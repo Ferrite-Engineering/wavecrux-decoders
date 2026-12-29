@@ -41,10 +41,10 @@
 #include "wcx/error.h"
 #include "wcx/export.h"
 
-// Ceilings: no supported protocol binds more than 128 signals (a x16 PCIe
-// PIPE link declares 81), and the widest bus a decoder reads is far below
-// 4096 bits.
-#define WCX_MAX_SIGNALS     128u
+// Ceilings: no supported protocol binds more than 160 signals (a x16 PCIe
+// PIPE link with its 8.0 GT/s signals declares 130), and the widest bus a
+// decoder reads is far below 4096 bits.
+#define WCX_MAX_SIGNALS     160u
 #define WCX_MAX_SIGNAL_BITS 4096u
 
 // One signal, as declared in the manifest.
