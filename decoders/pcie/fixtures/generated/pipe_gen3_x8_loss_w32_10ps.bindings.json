@@ -1,0 +1,37 @@
+{
+  "decoder": "ferrite.pcie_pipe_w32",
+  "signal_bindings": {
+    "pclk": "tb.dut.pclk",
+    "data": "tb.dut.rx_data",
+    "datak": "tb.dut.rx_datak",
+    "rxvalid": "tb.dut.rx_valid",
+    "data1": "tb.dut.rx_data1",
+    "datak1": "tb.dut.rx_datak1",
+    "rxvalid1": "tb.dut.rx_valid1",
+    "data2": "tb.dut.rx_data2",
+    "datak2": "tb.dut.rx_datak2",
+    "rxvalid2": "tb.dut.rx_valid2",
+    "data3": "tb.dut.rx_data3",
+    "datak3": "tb.dut.rx_datak3",
+    "rxvalid3": "tb.dut.rx_valid3",
+    "data4": "tb.dut.rx_data4",
+    "datak4": "tb.dut.rx_datak4",
+    "rxvalid4": "tb.dut.rx_valid4",
+    "data5": "tb.dut.rx_data5",
+    "datak5": "tb.dut.rx_datak5",
+    "rxvalid5": "tb.dut.rx_valid5",
+    "data6": "tb.dut.rx_data6",
+    "datak6": "tb.dut.rx_datak6",
+    "rxvalid6": "tb.dut.rx_valid6",
+    "data7": "tb.dut.rx_data7",
+    "datak7": "tb.dut.rx_datak7",
+    "rxvalid7": "tb.dut.rx_valid7",
+    "startblock": "tb.dut.rx_startblock",
+    "syncheader": "tb.dut.rx_syncheader",
+    "datavalid": "tb.dut.rx_datavalid"
+  },
+  "parameters": {
+    "line_rate": "gen3",
+    "scrambling": "on"
+  }
+}

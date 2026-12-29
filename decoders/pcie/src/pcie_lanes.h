@@ -179,4 +179,12 @@ void pcie_lanes_edge(pcie_lanes *ln, const pcie_lane_in *in, uint64_t edge_fs, u
 // unaligned run is emitted. The pipeline's own flush comes after.
 void pcie_lanes_flush(pcie_lanes *ln);
 
+// The decided link's physical lanes in logical order (§12.5) and its width,
+// or 0 while the link is undecided.
+unsigned pcie_lanes_link(const pcie_lanes *ln, uint8_t link[PCIE_MAX_LANES]);
+
+// §13.2: after a flush at the change into 8.0 GT/s, the lane layer starts
+// again undecided with the same parameters. False on allocation failure.
+bool pcie_lanes_restart(pcie_lanes *ln);
+
 #endif // PCIE_LANES_H

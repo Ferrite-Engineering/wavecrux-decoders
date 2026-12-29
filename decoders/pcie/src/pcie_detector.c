@@ -219,3 +219,21 @@ void pcie_detector_finish(pcie_detector *det, uint64_t now_fs) {
         lock_undetermined(det, now_fs);
     }
 }
+
+void pcie_detector_settle(pcie_detector *det, uint64_t now_fs) {
+    pcie_detector_finish(det, now_fs);
+}
+
+void pcie_detector_event(pcie_detector *det, const pcie_event *ev) {
+    for (unsigned i = 0; i < det->branches; i++) {
+        if (det->locked && i != det->winner) {
+            continue;
+        }
+        pcie_branch *b = &det->br[i];
+        if (det->dll) {
+            pcie_dll_fe_event(&b->fe.dll_fe, ev);
+        } else {
+            pcie_pipe_fe_event(&b->fe.pipe_fe, ev);
+        }
+    }
+}

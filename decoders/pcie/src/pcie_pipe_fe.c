@@ -18,10 +18,15 @@
 #define TS_NFTS     2
 #define TS_RATE     3
 #define TS_CTRL     4
+#define TS3_EQ      5  // syms[5..8]: 8.0 GT/s TS symbols 6-9 (protocol-notes.md §10.4)
 #define SKP_NOMINAL 3u // a SKP OS as sent carries 3 SKP symbols (§7)
+// ... and 12 SKP symbols at 8.0 GT/s (§13.5).
+#define SKP3_NOMINAL 12u
 
-// Data Rate Identifier bit 2: 5.0 GT/s supported (protocol-notes.md §2).
+// Data Rate Identifier bit 2: 5.0 GT/s supported (protocol-notes.md §2);
+// bit 3: 8.0 GT/s (§10.4).
 #define RATE_GEN2 0x04u
+#define RATE_GEN3 0x08u
 
 void pcie_pipe_fe_init(pcie_pipe_fe *fe, pcie_sink *sink, bool coalesce, bool show_idle) {
     memset(fe, 0, sizeof *fe);
@@ -30,10 +35,10 @@ void pcie_pipe_fe_init(pcie_pipe_fe *fe, pcie_sink *sink, bool coalesce, bool sh
     fe->show_idle = show_idle;
 }
 
-// Link# and Lane# are "PAD" when the symbol is the K symbol PAD, else
-// decimal (§7).
+// Link# and Lane# are "PAD" when the symbol is the K symbol PAD (§7), or at
+// 8.0 GT/s the data byte 0xF7 (§13.5); else decimal.
 static bool ts_is_pad(const pcie_ts *ts, unsigned at) {
-    return (ts->kmask & (1u << at)) != 0 && ts->syms[at] == PCIE_K_PAD;
+    return ts->syms[at] == PCIE_K_PAD && (ts->gen3 || (ts->kmask & (1u << at)) != 0);
 }
 
 static void ts_number(const pcie_ts *ts, unsigned at, char out[WCX_FMT_U64_CAP]) {
@@ -137,12 +142,49 @@ static bool same_ts_lists(const pcie_os_lanes *a, const pcie_os_lanes *b) {
     return true;
 }
 
+// §13.5: the 8.0 GT/s fields of a TS1 (symbols 6-9) or a TS2 (symbol 6).
+static void add_gen3_ts_fields(wcx_json *j, const pcie_ts *ts) {
+    const unsigned s6 = ts->syms[TS3_EQ];
+    if (ts->ts2) {
+        wcx_json_add_hex(j, "symbol6", s6, 2);
+        return;
+    }
+    const unsigned s7 = ts->syms[TS3_EQ + 1u];
+    const unsigned s8 = ts->syms[TS3_EQ + 2u];
+    const unsigned s9 = ts->syms[TS3_EQ + 3u];
+    const unsigned ec = s6 & 0x03u;
+    wcx_json_add_u64(j, "ec", ec);
+    wcx_json_add_bool(j, "reset_eieos_interval", (s6 & 0x04u) != 0);
+    wcx_json_add_u64(j, "tx_preset", (s6 >> 3u) & 0x0Fu);
+    wcx_json_add_bool(j, "use_preset", (s6 & 0x80u) != 0);
+    wcx_json_add_u64(j, ec == 1u ? "fs" : "pre_cursor", s7 & 0x3Fu);
+    wcx_json_add_u64(j, ec == 1u ? "lf" : "cursor", s8 & 0x3Fu);
+    wcx_json_add_u64(j, "post_cursor", s9 & 0x3Fu);
+    wcx_json_add_bool(j, "reject_coefficients", (s9 & 0x40u) != 0);
+    // Even parity over symbols 6, 7, 8 and bits 6:0 of symbol 9, carried in
+    // symbol 9 bit 7 (protocol-notes.md §10.4).
+    unsigned par = s6 ^ s7 ^ s8 ^ (s9 & 0x7Fu);
+    par ^= par >> 4u;
+    par ^= par >> 2u;
+    par ^= par >> 1u;
+    wcx_json_add_bool(j, "parity_ok", (par & 1u) == ((s9 >> 7u) & 1u));
+}
+
+// The Data Rate Identifier's highest rate (§7; §13.10 adds gen3 at 8.0 GT/s).
+static const char *ts_gen(const pcie_ts *ts) {
+    const unsigned rate = ts->syms[TS_RATE];
+    if (ts->gen3 && (rate & RATE_GEN3) != 0) {
+        return "gen3";
+    }
+    return (rate & RATE_GEN2) != 0 ? "gen2" : "gen1";
+}
+
 static void emit_ts(pcie_pipe_fe *fe, const pcie_ts *ts, uint64_t count, uint64_t start_fs,
                     uint64_t end_fs) {
     wcx_arena *a = pcie_sink_arena(fe->sink);
     const unsigned ctrl = ts->syms[TS_CTRL];
     const char *name = ts->ts2 ? "TS2" : "TS1";
-    const char *gen = (ts->syms[TS_RATE] & RATE_GEN2) != 0 ? "gen2" : "gen1";
+    const char *gen = ts_gen(ts);
     const bool multi = ts->lanes.bound > 1u;
     char link[LANE_LIST_CAP] = {0};
     char lane[LANE_LIST_CAP] = {0};
@@ -172,6 +214,10 @@ static void emit_ts(pcie_pipe_fe *fe, const pcie_ts *ts, uint64_t count, uint64_
                                      (unsigned)ts->syms[TS_NFTS], gen)
                   : wcx_arena_printf(a, "%s %s=%s %s=%s n_fts=%u %s", name, link_key, link,
                                      lane_key, lane, (unsigned)ts->syms[TS_NFTS], gen);
+    if (ts->gen3 && !ts->ts2) {
+        // §13.10: the equalization phase.
+        label = wcx_arena_printf(a, "%s EC=%u", pcie_str(label), ts->syms[TS3_EQ] & 0x03u);
+    }
     wcx_json j;
     wcx_json_begin(&j, a);
     wcx_json_add_str(&j, "type", ts->ts2 ? "ts2" : "ts1");
@@ -192,6 +238,9 @@ static void emit_ts(pcie_pipe_fe *fe, const pcie_ts *ts, uint64_t count, uint64_
     wcx_json_add_bool(&j, "loopback", (ctrl & 0x04u) != 0);
     wcx_json_add_bool(&j, "disable_scrambling", (ctrl & 0x08u) != 0);
     wcx_json_add_bool(&j, "compliance_receive", (ctrl & 0x10u) != 0);
+    if (ts->gen3) {
+        add_gen3_ts_fields(&j, ts);
+    }
     pcie_sink_emit(fe->sink, start_fs, end_fs, label, wcx_json_end(&j), false);
 }
 
@@ -235,6 +284,10 @@ static void emit_run(pcie_pipe_fe *fe, pcie_event_kind kind, const pcie_ts *ts, 
         case PCIE_EV_FRAMING_LANE:
         case PCIE_EV_PAD_MISPLACED:
         case PCIE_EV_BREAK:
+        case PCIE_EV_SDS:
+        case PCIE_EV_UNKNOWN_BLOCK:
+        case PCIE_EV_FRAMING:
+        case PCIE_EV_NOT_DECODED:
         default: /* defensive: only the three coalescable kinds reach here */
             break;
     }
@@ -285,9 +338,10 @@ static void emit_skp_lanes(pcie_pipe_fe *fe, const pcie_event *ev) {
     const pcie_os_lanes *l = &ev->lanes;
     char counts[LANE_LIST_CAP] = {0};
     lane_list(l, LIST_SKP, counts);
+    const unsigned nominal_count = ev->gen3 ? SKP3_NOMINAL : SKP_NOMINAL;
     bool nominal = true;
     for (unsigned lane = 0; lane < l->bound && lane < PCIE_MAX_LANES; lane++) {
-        if ((l->skp & (1u << lane)) != 0 && l->skp_count[lane] != SKP_NOMINAL) {
+        if ((l->skp & (1u << lane)) != 0 && l->skp_count[lane] != nominal_count) {
             nominal = false;
         }
     }
@@ -296,6 +350,9 @@ static void emit_skp_lanes(pcie_pipe_fe *fe, const pcie_event *ev) {
     wcx_json_begin(&j, a);
     wcx_json_add_str(&j, "type", "skp");
     wcx_json_add_str(&j, "skp_symbols", counts);
+    if (ev->gen3) {
+        wcx_json_add_hex(&j, "lfsr", ev->lfsr, 6); // §13.5
+    }
     pcie_sink_emit(fe->sink, ev->start_fs, ev->end_fs, label, wcx_json_end(&j), false);
 }
 
@@ -305,14 +362,17 @@ static void emit_skp(pcie_pipe_fe *fe, const pcie_event *ev) {
         return;
     }
     wcx_arena *a = pcie_sink_arena(fe->sink);
-    const char *label =
-        ev->u.count == SKP_NOMINAL
-            ? "SKP"
-            : wcx_arena_printf(a, "SKP " PCIE_TIMES "%llu", (unsigned long long)ev->u.count);
+    const uint64_t nominal = ev->gen3 ? SKP3_NOMINAL : SKP_NOMINAL;
+    const char *label = ev->u.count == nominal ? "SKP"
+                                               : wcx_arena_printf(a, "SKP " PCIE_TIMES "%llu",
+                                                                  (unsigned long long)ev->u.count);
     wcx_json j;
     wcx_json_begin(&j, a);
     wcx_json_add_str(&j, "type", "skp");
     wcx_json_add_u64(&j, "skp_symbols", ev->u.count);
+    if (ev->gen3) {
+        wcx_json_add_hex(&j, "lfsr", ev->lfsr, 6); // §13.5
+    }
     pcie_sink_emit(fe->sink, ev->start_fs, ev->end_fs, label, wcx_json_end(&j), false);
 }
 
@@ -350,6 +410,8 @@ static void emit_frame(pcie_pipe_fe *fe, const pcie_event *ev) {
     }
     wcx_arena *a = pcie_sink_arena(fe->sink);
     const char *edb = k->edb ? ", EDB" : "";
+    // §13.8: at 8.0 GT/s a packet ends by its length, there is no END.
+    const char *end = k->edb ? "EDB" : (k->gen3 ? "length" : "END");
     const bool has_seq = k->tlp && k->length >= 2u;
     const char *label = NULL;
     if (has_seq) {
@@ -368,7 +430,7 @@ static void emit_frame(pcie_pipe_fe *fe, const pcie_event *ev) {
         wcx_json_add_u64(&j, "seq", pcie_tlp_seq(k->head));
     }
     wcx_json_add_u64(&j, "symbols", k->length);
-    wcx_json_add_str(&j, "end", k->edb ? "EDB" : "END");
+    wcx_json_add_str(&j, "end", end);
     pcie_sink_emit(fe->sink, ev->start_fs, ev->end_fs, label, wcx_json_end(&j), false);
 }
 
@@ -387,6 +449,20 @@ void pcie_pipe_fe_event(void *ctx, const pcie_event *ev) {
         case PCIE_EV_EIOS:
             flush_pending(fe);
             emit_eios(fe, ev);
+            return;
+        case PCIE_EV_SDS: {
+            flush_pending(fe);
+            wcx_json j;
+            wcx_json_begin(&j, pcie_sink_arena(fe->sink));
+            wcx_json_add_str(&j, "type", "sds");
+            pcie_sink_emit(fe->sink, ev->start_fs, ev->end_fs, "SDS", wcx_json_end(&j), false);
+            return;
+        }
+        case PCIE_EV_UNKNOWN_BLOCK:
+        case PCIE_EV_FRAMING:
+        case PCIE_EV_NOT_DECODED:
+            flush_pending(fe);
+            pcie_fe_emit_error(fe->sink, ev);
             return;
         case PCIE_EV_IDLE_RUN:
             flush_pending(fe);

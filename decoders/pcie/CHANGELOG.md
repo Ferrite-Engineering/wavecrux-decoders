@@ -8,6 +8,30 @@ All notable changes to the PCIe decoders (`wcx_pcie`). The format is
 
 ### Added
 
+- 8.0 GT/s (Gen3, 128b/130b) in the PIPE and Data Link Layer decoders
+  (`SPEC.md` §13), x1 to x16, version 0.4.0. New optional signals `rate`,
+  `startblock`, `syncheader` and `datavalid` (and lane l's own
+  `startblock<l>`, `syncheader<l>`, `datavalid<l>`), appended after the
+  existing ones, and the `line_rate` parameter (`auto`: from the rate
+  signal; `gen3`: 8.0 GT/s throughout). Each clock edge is decoded at its
+  rate, so one instance follows training at 2.5 GT/s, Recovery and
+  equalization at 8.0 GT/s and back (`Rate 8.0 GT/s`; a packet open at the
+  change is `Packet truncated by rate change`). At 8.0 GT/s: per-lane
+  descrambling with the Gen3 seeds (synchronised by EIEOS, or by the LFSR
+  value a SKP carries, for a trace that starts in L0); TS1 with the
+  equalization fields (`ec`, presets, FS/LF or coefficients, reject,
+  parity) and `EC=` in the label, TS2, SKP with its length and `lfsr`,
+  EIEOS, EIOS, SDS and FTS; TLP and DLLP frames and the full Data Link
+  Layer decode, nullified TLPs (EDB) included; ten framing errors (sync
+  header, framing token, SDP, STP Frame CRC or parity, STP length, EDB,
+  EDS position, ordered set without EDS, data after EDS, lanes
+  disagreeing); `lanes_aligned` with per-lane offsets, `lane_skew` and
+  `lane_mismatch` on a multi-lane link; `not_decoded` runs, `block_short`
+  and `no_block`. The serial line decoders stay 8b/10b; 16.0 GT/s is not
+  decoded. Needed first by the Pro 8.0 GT/s link analysis.
+- The shared plumbing accepts up to 160 signals per decoder (was 128): a
+  x16 PIPE binding with its 8.0 GT/s signals declares 130.
+
 - Auto-bind names for common PIPE signal spellings (`SPEC.md` §2): `datak`
   also binds to `data_k` and names ending in `_data_k`, `_datak` or `_k`
   (`phy_tx_data_k`), and `rxvalid` to `rx_active`, `rx_valid` and names

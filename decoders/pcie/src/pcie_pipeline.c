@@ -591,10 +591,12 @@ static pcie_trunc_by gating_trunc(pcie_break_reason reason) {
             return PCIE_TRUNC_RXVALID;
         case PCIE_BREAK_TXELECIDLE:
             return PCIE_TRUNC_TXELECIDLE;
+        case PCIE_BREAK_RATE:
+            return PCIE_TRUNC_RATE; // §13.2
         case PCIE_BREAK_ELECIDLE:
         case PCIE_BREAK_UNKNOWN:
         case PCIE_BREAK_FLUSH:
-        default: /* only the three gating reasons reach here */
+        default: /* only the gating reasons reach here */
             return PCIE_TRUNC_ELECIDLE;
     }
 }
@@ -606,7 +608,7 @@ void pcie_pipeline_break(pcie_pipeline *p, pcie_break_reason reason) {
         return;
     }
     const bool gating = reason == PCIE_BREAK_RXVALID || reason == PCIE_BREAK_TXELECIDLE ||
-                        reason == PCIE_BREAK_ELECIDLE;
+                        reason == PCIE_BREAK_ELECIDLE || reason == PCIE_BREAK_RATE;
     run_end(p);
     break_os(p, gating);
     if (p->state == PST_PKT && gating) {

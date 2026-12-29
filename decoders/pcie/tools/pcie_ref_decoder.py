@@ -906,6 +906,8 @@ def decode(vcd: str, bindings: dict) -> tuple[int, list[Tx]]:
     decoder = bindings["decoder"]
     if decoder in SERIAL_IDS:
         return decode_serial(vcd, bindings)
+    if _g3_bindings(bindings):
+        return decode_g3(vcd, bindings)
     kind = "pipe" if decoder.startswith("ferrite.pcie_pipe") else "dll"
     n = int(decoder.rsplit("_w", 1)[1]) // 8
     params = {"scrambling": "auto", "sample_point": "before_edge", "coalesce": True, "show_idle": False}
@@ -1289,6 +1291,607 @@ def decode_serial(vcd: str, bindings: dict) -> tuple[int, list[Tx]]:
     line.finish_pre()
     scr.flush()
     line.finish_post()
+    return fpt, scr.finish()
+
+
+# ── 8.0 GT/s, x1 (SPEC §13) ──────────────────────────────────────────────────
+# A decoding-direction reading of SPEC §13 for one lane. The LFSR here runs
+# a byte at a time from a precomputed 8-step transition (not the encoder's
+# bit loop), and the Frame CRC is the XOR-set form of protocol-notes §10.6.
+
+G3_SEEDS = (0x1DBFBC, 0x0607BB, 0x1EC760, 0x18C0DB, 0x010F12, 0x19CFC9, 0x0277CE, 0x1BB807)
+G3_FERR = {
+    "sync_header": "A block's sync header is 01 (ordered set) or 10 (data).",
+    "token": "A data stream holds only IDL, SDP, STP, EDB and EDS tokens and the packets they start.",
+    "sdp": "The SDP token is 0xF0 followed by 0xAC.",
+    "stp_crc": "The STP token's Frame CRC and Frame Parity do not match its Length.",
+    "stp_length": "An STP token's Length counts at least 5 DW: the token, a 3-DW header and the LCRC.",
+    "edb": "EDB is four 0xC0 symbols right after a TLP.",
+    "eds_position": "EDS takes the last four symbols of a data block.",
+    "os_without_eds": "An ordered set block inside a data stream must follow an EDS token.",
+    "data_after_eds": "After EDS the next block is an ordered set block.",
+}
+
+
+def _g3_step_tables():
+    """For each 23-bit state, the key byte and the next state are linear in
+    the state: build them from the images of the 23 unit states."""
+    keys, nexts = [], []
+    for bit in range(23):
+        s = 1 << bit
+        k = 0
+        for i in range(8):
+            out = (s >> 22) & 1
+            k |= out << i
+            s = ((s << 1) & 0x7FFFFF) ^ (0x210125 if out else 0)
+        keys.append(k)
+        nexts.append(s)
+    return keys, nexts
+
+
+_G3_KEYS, _G3_NEXT = _g3_step_tables()
+
+
+def g3_key(state: int) -> tuple[int, int]:
+    """(key byte, next state) for one symbol."""
+    k = 0
+    nxt = 0
+    bit = 0
+    while state:
+        if state & 1:
+            k ^= _G3_KEYS[bit]
+            nxt ^= _G3_NEXT[bit]
+        state >>= 1
+        bit += 1
+    return k, nxt
+
+
+def g3_fcrc(length: int) -> int:
+    sets = (0x4D7, 0x6BC, 0x35E, 0x1AF)
+    return sum((bin(length & m).count("1") & 1) << i for i, m in enumerate(sets))
+
+
+class G3Ref:
+    """One lane at 8.0 GT/s, emitting into the winning 8b/10b pipeline `pl`
+    (its stretch, sequence tracking and output)."""
+
+    def __init__(self, pl: Pipeline, scr_off: bool, show_idle: bool, coalesce: bool) -> None:
+        self.pl = pl
+        self.scr_off = scr_off
+        self.show_idle = show_idle
+        self.coalesce = coalesce
+        self.begin()
+
+    def begin(self) -> None:
+        self.cur = None             # [sh, syms, times, want, e1]
+        self.started = False
+        self.nb = None              # [count, start, end]
+        self.lfsr = G3_SEEDS[0]
+        self.synced = self.scr_off
+        self.state = "none"
+        self.tok = []               # symbols of the token or packet being read: (byte, s, e)
+        self.tok_kind = None        # None, "sdp", "dllp", "stp", "tlp", "peek", "edb"
+        self.need = 0
+        self.idle = None
+        self.nd = None              # [reason, count, start, end]
+        self.osrun = None           # [key, kind, count, start, end, fields-maker]
+        self.xz = None
+
+    # output
+    def side(self, tx: Tx) -> None:
+        self.pl.emit_external(tx)
+
+    def end_osrun(self) -> None:
+        if self.osrun is None:
+            return
+        key, kind, count, s, e, make = self.osrun
+        self.osrun = None
+        self.pl.emit(make(count, s, e))
+
+    def end_idle(self) -> None:
+        if self.idle is None:
+            return
+        n, s, e = self.idle
+        self.idle = None
+        self.end_osrun()
+        if self.pl.kind == "pipe" and self.show_idle:
+            self.pl.emit(Tx(s, e, f"Idle ×{n}" if n > 1 else "Idle", False, [("type", "idle"), ("symbols", n)]))
+
+    def out(self, tx: Tx) -> None:
+        """A pipeline transaction: it ends the runs in progress."""
+        self.end_osrun()
+        self.pl.emit(tx)
+
+    def end_nd(self) -> None:
+        if self.nd is None:
+            return
+        reason, cnt, s, e = self.nd
+        self.nd = None
+        label = "Data not decoded (no data stream)" if reason == "no_stream" else \
+            "Not decoded (scrambler not synchronised)"
+        self.out(Tx(s, e, label, False, [("type", "not_decoded"), ("reason", reason), ("blocks", cnt)]))
+
+    def add_nd(self, reason: str, s: int, e: int) -> None:
+        if self.nd is not None and self.nd[0] != reason:
+            self.end_nd()
+        if self.nd is None:
+            self.end_idle()
+            self.nd = [reason, 0, s, e]
+        self.nd[1] += 1
+        self.nd[3] = e
+
+    def framing(self, reason: str, extra: list, s: int, e: int, label: str) -> None:
+        self.end_idle()
+        self.out(Tx(s, e, label, True, [("type", "framing_error"), ("reason", reason)] + extra +
+                    [("error", G3_FERR[reason])]))
+        self.state = "none"
+        self.tok, self.tok_kind = [], None
+
+    # the stream
+    def close(self, why: str | None) -> None:
+        """The stream stops: a held TLP is reported; an open packet is
+        truncated by `why` (None: dropped)."""
+        if self.tok_kind == "peek":
+            self.packet(False)
+        elif self.tok_kind in ("dllp", "tlp") and why is not None:
+            body_n = len(self.tok) - (2 if self.tok_kind == "dllp" else 4)
+            sym = body_n if self.tok_kind == "dllp" else body_n + 2
+            self.out(Tx(self.tok[0][1], self.tok[-1][2], f"Packet truncated by {why}", True,
+                        [("type", "truncated"), ("packet", "dllp" if self.tok_kind == "dllp" else "tlp"),
+                         ("symbols", sym), ("error", "The packet ended before the length its token gives.")]))
+        self.tok, self.tok_kind = [], None
+
+    def packet(self, edb: bool, end_e: int | None = None) -> None:
+        pl = self.pl
+        toks = self.tok
+        kind = self.tok_kind
+        a = toks[0][1]
+        if kind == "dllp":
+            body = bytes(b for b, _, _ in toks[2:])
+            e = toks[-1][2]
+            self.tok, self.tok_kind = [], None
+            if pl.kind == "pipe":
+                self.out(Tx(a, e, "DLLP frame (6 symbols)", False,
+                            [("type", "dllp_frame"), ("short_label", "DLLP"), ("symbols", 6), ("end", "length")]))
+                return
+            tx = decode_dllp(body, a, e)
+            self.end_osrun()
+            if self.coalesce and not tx.err:
+                pl.stretch.append((body, a, e))
+            else:
+                pl.emit(tx)
+            return
+        stp = [b for b, _, _ in toks[:4]]
+        seq = ((stp[2] & 0xF) << 8) | stp[3]
+        body = bytes([stp[2] & 0xF, stp[3]]) + bytes(b for b, _, _ in toks[4:self.tlp_end])
+        e = end_e if end_e is not None else toks[self.tlp_end - 1][2]
+        self.tok, self.tok_kind = [], None
+        if pl.kind == "pipe":
+            n = len(body)
+            self.out(Tx(a, e, f"TLP frame seq={seq} ({n} symbols" + (", EDB)" if edb else ")"), False,
+                        [("type", "tlp_frame"), ("short_label", "TLP"), ("seq", seq), ("symbols", n),
+                         ("end", "EDB" if edb else "length")]))
+            return
+        self.out(pl.decode_tlp(body, EDB if edb else END, a, e))
+
+    def symbol(self, b: int, s: int, e: int, last: bool) -> None:
+        k = self.tok_kind
+        if k == "peek":
+            if b == 0xC0:
+                self.tok.append((b, s, e))
+                self.tok_kind = "edb"
+                return
+            self.packet(False)
+        elif k == "edb":
+            if b != 0xC0:
+                first = self.tok[self.tlp_end][1]
+                self.framing("edb", [("symbol", h2(b))], first, e, "Framing error: malformed EDB")
+                return
+            self.tok.append((b, s, e))
+            if len(self.tok) - self.tlp_end == 4:
+                self.packet(True, e)
+            return
+        elif k == "sdp":
+            if b != 0xAC:
+                self.framing("sdp", [("symbol", h2(b))], self.tok[0][1], e, f"Framing error: SDP second symbol {h2(b)}")
+                return
+            self.tok.append((b, s, e))
+            self.tok_kind = "dllp"
+            return
+        elif k == "dllp":
+            self.tok.append((b, s, e))
+            if len(self.tok) == 8:
+                self.packet(False)
+            return
+        elif k == "stp":
+            self.tok.append((b, s, e))
+            if len(self.tok) == 4:
+                self.stp_done(last)
+            return
+        elif k == "tlp":
+            self.tok.append((b, s, e))
+            if len(self.tok) == self.tlp_end:
+                self.tok_kind = "peek"
+            return
+        # a token starts
+        if b == 0x00:
+            if self.idle is None:
+                self.idle = [0, s, e]
+            self.idle[0] += 1
+            self.idle[2] = e
+            return
+        self.end_idle()
+        if b == 0xF0:
+            self.tok, self.tok_kind = [(b, s, e)], "sdp"
+        elif b & 0x0F == 0x0F:
+            self.tok, self.tok_kind = [(b, s, e)], "stp"
+        elif b == 0xC0:
+            self.framing("edb", [("symbol", "0xC0")], s, e, "Framing error: EDB not after a TLP")
+        else:
+            self.framing("token", [("symbol", h2(b))], s, e, f"Framing error: {h2(b)} is not a framing token")
+
+    def stp_done(self, last: bool) -> None:
+        t = [b for b, _, _ in self.tok]
+        s, e = self.tok[0][1], self.tok[-1][2]
+        if t == [0x1F, 0x80, 0x90, 0x00]:
+            self.tok, self.tok_kind = [], None
+            if not last:
+                self.framing("eds_position", [], s, e, "Framing error: EDS not at the end of a block")
+            else:
+                self.state = "eds"
+            return
+        length = (t[0] >> 4) | ((t[1] & 0x7F) << 4)
+        fc = t[2] >> 4
+        par = (bin(length).count("1") + bin(fc).count("1")) & 1
+        if fc != g3_fcrc(length) or par != t[1] >> 7:
+            self.framing("stp_crc", [("symbol", h2(t[0]))], s, e, "Framing error: STP frame CRC or parity")
+            return
+        if length < 5:
+            self.framing("stp_length", [("length", length)], s, e, f"Framing error: STP length {length} DW")
+            return
+        self.tlp_end = 4 * length
+        self.tok_kind = "tlp"
+
+    def stream_break(self, why: str | None) -> None:
+        self.end_nd()
+        self.close(why)
+        self.end_idle()
+        self.end_osrun()
+        self.pl.end_stretch()
+        self.state = "none"
+
+    # blocks
+    def block(self, sh: int, syms: list, times: list, e1: bool) -> None:
+        was_synced = self.synced
+        p = list(syms)
+        s0, e0 = times[0][0], times[-1][1]
+        if sh != 1:
+            for i in range(16):
+                key, self.lfsr = g3_key(self.lfsr)
+                if sh == 2 and not self.scr_off:
+                    p[i] ^= key
+            kind = "data"
+        elif syms[0] == 0xAA:
+            kind = "unknown"
+            if e1:
+                m = syms.index(0xE1)
+                kind = "skp"
+                lfsr = ((syms[m + 1] & 0x7F) << 16) | (syms[m + 2] << 8) | syms[m + 3]
+                if not self.synced and not self.scr_off:
+                    self.lfsr, self.synced = lfsr, True
+        else:
+            keys = []
+            for _ in range(16):
+                key, self.lfsr = g3_key(self.lfsr)
+                keys.append(key)
+            if syms[0] in (0x1E, 0x2D) and not self.scr_off:
+                for i in range(1, 14):
+                    p[i] ^= keys[i]
+            kind = self.classify(p, was_synced)
+            if kind == "eieos":
+                self.lfsr, self.synced = G3_SEEDS[0], True
+        if sh in (0, 3):
+            shs = "0b" + format(sh, "02b")
+            self.end_nd()
+            self.close("framing error")
+            self.framing("sync_header", [("sync_header", shs)], s0, e0, f"Framing error: sync header {shs}")
+            return
+        if kind != "data":
+            if self.state == "stream":
+                self.end_nd()
+                self.close("framing error")
+                self.framing("os_without_eds", [], s0, e0, "Framing error: ordered set block without EDS")
+            self.state = {"sds": "stream", "skp": "join"}.get(kind, "none")
+            if kind in ("ts1", "ts2") and not was_synced:
+                self.add_nd("unsynced", s0, e0)
+                return
+            self.end_nd()
+            self.end_idle()
+            self.os_block(kind, p, s0, e0)
+            return
+        if not was_synced:
+            self.add_nd("unsynced", s0, e0)
+            self.close(None)
+            self.state = "none"
+            return
+        if self.state == "eds":
+            self.end_nd()
+            self.close("framing error")
+            self.framing("data_after_eds", [], s0, e0, "Framing error: data block after EDS")
+            return
+        if self.state == "none":
+            self.add_nd("no_stream", s0, e0)
+            return
+        self.state = "stream"
+        self.end_nd()
+        for i in range(16):
+            if self.state != "stream":
+                return
+            self.symbol(p[i], times[i][0], times[i][1], i == 15)
+
+    @staticmethod
+    def classify(p: list, synced: bool) -> str:
+        if p[0] == 0x1E:
+            return "ts1" if (not synced or p[10:14] == [0x4A] * 4) else "unknown"
+        if p[0] == 0x2D:
+            return "ts2" if (not synced or p[10:14] == [0x45] * 4) else "unknown"
+        if p[0] == 0x00:
+            return "eieos" if p[:16] == [0x00, 0xFF] * 8 else "unknown"
+        if p[0] == 0x66:
+            return "eios" if p[:16] == [0x66] * 16 else "unknown"
+        if p[0] == 0xE1:
+            return "sds" if p[1:16] == [0x55] * 15 else "unknown"
+        if p[0] == 0x55:
+            return "fts"
+        return "unknown"
+
+    def os_block(self, kind: str, p: list, s: int, e: int) -> None:
+        pl = self.pl
+        if kind == "unknown":
+            self.out(Tx(s, e, "Unknown ordered set", True,
+                        [("type", "unknown_os"), ("symbol", h2(p[0])),
+                         ("error", "The block is not a recognised 8.0 GT/s ordered set.")]))
+            return
+        if pl.kind != "pipe":
+            if kind != "skp":
+                pl.end_stretch()
+            return
+        if kind in ("ts1", "ts2", "eieos", "fts"):
+            key = (kind, tuple(p[:14]) if kind in ("ts1", "ts2") else None)
+            if self.coalesce and self.osrun is not None and self.osrun[0] == key:
+                self.osrun[2] += 1
+                self.osrun[4] = e
+                return
+            self.end_osrun()
+            q = list(p)
+            if kind in ("eieos", "fts"):
+                name = kind.upper()
+
+                def make(n, a, b, name=name, kind=kind):
+                    return Tx(a, b, f"{name} ×{n}" if n > 1 else name, False, [("type", kind), ("count", n)])
+            else:
+                def make(n, a, b, q=q, kind=kind):
+                    return self.ts_tx(kind, q, n, a, b)
+            self.osrun = [key, kind, 1, s, e, make]
+            if not self.coalesce:
+                self.end_osrun()
+            return
+        if kind == "skp":
+            m = p.index(0xE1)
+            lfsr = ((p[m + 1] & 0x7F) << 16) | (p[m + 2] << 8) | p[m + 3]
+            self.out(Tx(s, e, "SKP" if m == 12 else f"SKP ×{m}", False,
+                        [("type", "skp"), ("skp_symbols", m), ("lfsr", f"0x{lfsr:06X}")]))
+        elif kind == "eios":
+            self.out(Tx(s, e, "EIOS", False, [("type", "eios")]))
+        else:
+            self.out(Tx(s, e, "SDS", False, [("type", "sds")]))
+
+    @staticmethod
+    def ts_tx(kind: str, p: list, n: int, s: int, e: int) -> Tx:
+        num = lambda v: "PAD" if v == 0xF7 else str(v)  # noqa: E731
+        rate, ctrl = p[4], p[5]
+        gen = "gen3" if rate & 8 else "gen2" if rate & 4 else "gen1"
+        label = f"{kind.upper()}{' ×' + str(n) if n > 1 else ''} link={num(p[1])} lane={num(p[2])} n_fts={p[3]} {gen}"
+        f = [("type", kind), ("count", n), ("link", num(p[1])), ("lane", num(p[2])), ("n_fts", p[3]),
+             ("rate_id", h2(rate)), ("training_control", h2(ctrl)), ("hot_reset", bool(ctrl & 1)),
+             ("disable_link", bool(ctrl & 2)), ("loopback", bool(ctrl & 4)),
+             ("disable_scrambling", bool(ctrl & 8)), ("compliance_receive", bool(ctrl & 16))]
+        if kind == "ts2":
+            return Tx(s, e, label, False, f + [("symbol6", h2(p[6]))])
+        ec = p[6] & 3
+        f += [("ec", ec), ("reset_eieos_interval", bool(p[6] & 4)), ("tx_preset", (p[6] >> 3) & 15),
+              ("use_preset", bool(p[6] & 0x80)), ("fs" if ec == 1 else "pre_cursor", p[7] & 63),
+              ("lf" if ec == 1 else "cursor", p[8] & 63), ("post_cursor", p[9] & 63),
+              ("reject_coefficients", bool(p[9] & 64)),
+              ("parity_ok", bin(p[6] | (p[7] << 8) | (p[8] << 16) | ((p[9] & 0x7F) << 24)).count("1") % 2
+               == p[9] >> 7)]
+        return Tx(s, e, label + f" EC={ec}", False, f)
+
+    # edges
+    def end_xz(self) -> None:
+        if self.xz is not None:
+            a, b, n = self.xz
+            self.xz = None
+            self.side(Tx(a, b, "X/Z on data", True, [("type", "unknown_value"), ("edges", n),
+                                                     ("error", ERROR_TEXT["unknown_value"])]))
+
+    def end_nb(self) -> None:
+        if self.nb is not None:
+            c, a, b = self.nb
+            self.nb = None
+            self.side(Tx(a, b, f"Symbols outside a block ({c} symbols)", True,
+                         [("type", "no_block"), ("symbols", c),
+                          ("error", "Symbols arrived with no block open (startblock was not set).")]))
+
+    def edge(self, gap: str | None, dv: bool, sb: bool, sh: int, data: int, n: int, tfs: int, p: int) -> None:
+        span = (tfs, tfs + ((n - 1) * p) // n + p // n)
+        if gap is not None:
+            self.cur = None
+            self.started = False
+            self.end_nb()
+            if gap == "unknown":
+                if self.xz is None:
+                    self.xz = [span[0], span[1], 0]
+                self.xz[1] = span[1]
+                self.xz[2] += 1
+            else:
+                self.end_xz()
+            self.stream_break(None if gap == "unknown" else gap)
+            return
+        self.end_xz()
+        if not dv:
+            return
+        if sb:
+            self.end_nb()
+            if self.cur is not None:
+                c = len(self.cur[1])
+                self.side(Tx(self.cur[2][0][0], self.cur[2][-1][1], f"Block cut short ({c} symbols)", True,
+                             [("type", "block_short"), ("symbols", c),
+                              ("error", "A new block started before the previous one had all its symbols.")]))
+            self.cur = [sh, [], [], 16, False]
+            self.started = True
+        for j in range(n):
+            st = tfs + (j * p) // n
+            b = (data >> (8 * j)) & 0xFF
+            if self.cur is None:
+                if self.started:
+                    if self.nb is None:
+                        self.nb = [0, st, 0]
+                    self.nb[0] += 1
+                    self.nb[2] = st + p // n
+                continue
+            c = self.cur
+            c[1].append(b)
+            c[2].append((st, st + p // n))
+            k = len(c[1])
+            if c[0] == 1 and c[1][0] == 0xAA:
+                if k == 1:
+                    c[3] = 21
+                elif not c[4] and b == 0xE1:
+                    c[4] = True
+                    c[3] = k + 3
+                elif not c[4] and b != 0xAA:
+                    c[3] = max(16, k)
+            if k >= c[3]:
+                self.cur = None
+                self.block(c[0], c[1], c[2], c[4])
+
+    def end(self, why: str) -> None:
+        self.cur = None
+        self.end_nb()
+        self.stream_break(why)
+        self.end_nd()
+        self.end_xz()
+
+
+def _g3_bindings(bindings: dict) -> bool:
+    sb = bindings["signal_bindings"]
+    return ("rate" in sb or "startblock" in sb or
+            str(bindings.get("parameters", {}).get("line_rate", "auto")) == "gen3")
+
+
+def decode_g3(vcd: str, bindings: dict) -> tuple[int, list[Tx]]:
+    """SPEC §13 for x1: 8b/10b edges as decode() reads them, 8.0 GT/s edges
+    through G3Ref, rate changes as §13.2 says."""
+    decoder = bindings["decoder"]
+    kind = "pipe" if decoder.startswith("ferrite.pcie_pipe") else "dll"
+    n = int(decoder.rsplit("_w", 1)[1]) // 8
+    params = {"scrambling": "auto", "sample_point": "before_edge", "coalesce": True, "show_idle": False,
+              "line_rate": "auto"}
+    params.update(bindings.get("parameters", {}))
+    coalesce, show_idle = _flag(params["coalesce"]), _flag(params["show_idle"])
+    sb = bindings["signal_bindings"]
+    fpt, end, changes, _ = read_vcd(vcd, sb)
+    width = {"pclk": 1, "data": 8 * n, "datak": n, "rxvalid": 1, "txelecidle": 1, "rxstatus": 3, "rate": 2,
+             "startblock": 1, "syncheader": 2, "datavalid": 1}
+
+    def val(sample: dict, sig: str) -> str:
+        v = sample.get(sig)
+        w = width[sig]
+        if v is None:
+            return "0" * w
+        return v[-w:] if len(v) > w else v
+
+    scr = Scrambler(kind, params["scrambling"], coalesce, show_idle)
+    g3: G3Ref | None = None
+    prev_rate = None
+    last_known = None
+    prev = None
+    prev_t = None
+    for t, sample in host_samples(changes, end):
+        if prev is not None and val(prev, "pclk") == "0" and val(sample, "pclk") == "1":
+            src = prev if params["sample_point"] == "before_edge" else sample
+            tfs = t * fpt
+            p = 0 if prev_t is None else tfs - prev_t
+            prev_t = tfs
+            span_e = (tfs, tfs + ((n - 1) * p) // n + p // n)
+            if params["line_rate"] == "gen3":
+                rate = 2
+            elif "rate" in sb:
+                rv = val(src, "rate")
+                if any(c in "xz" for c in rv):
+                    rate = prev_rate if prev_rate is not None else 0
+                else:
+                    rate = int(rv, 2)
+                    if kind == "pipe" and rate != last_known:
+                        names = {0: "2.5 GT/s", 1: "5.0 GT/s", 2: "8.0 GT/s", 3: "16.0 GT/s"}
+                        scr.emit(Tx(span_e[0], span_e[1],
+                                    f"Rate {names[rate]}" + (" (not decoded)" if rate == 3 else ""), False,
+                                    [("type", "rate"), ("rate", names[rate]), ("code", rate)]))
+                    last_known = rate
+            else:
+                rate = 0
+            if rate >= 2:
+                if prev_rate is None or prev_rate < 2:
+                    scr.gate("rate change")
+                    if scr.locked is None:
+                        off = scr.pipes["off"]
+                        span = (off.out[-1].start, off.out[-1].end) if off.out else (off.last_sym or (tfs, tfs))
+                        scr._lock("off", span, "undetermined")
+                    g3 = G3Ref(scr.pipes[scr.locked], params["scrambling"] == "off", show_idle, coalesce)
+                elif prev_rate == 2 and rate == 3:
+                    g3.end("rate change")
+                elif prev_rate == 3 and rate == 2:
+                    g3.begin()
+                prev_rate = rate
+                if rate == 2:
+                    gap = None
+                    if "rxvalid" in sb and val(src, "rxvalid") == "0":
+                        gap = "rxvalid"
+                    elif "txelecidle" in sb and val(src, "txelecidle") == "1":
+                        gap = "txelecidle"
+                    d = val(src, "data")
+                    sbv = val(src, "startblock") if "startblock" in sb else "0"
+                    dvv = val(src, "datavalid") if "datavalid" in sb else "1"
+                    shv = val(src, "syncheader") if "syncheader" in sb else "00"
+                    if gap is None and (any(c in "xz" for c in d + sbv + dvv) or
+                                        (sbv == "1" and any(c in "xz" for c in shv))):
+                        gap = "unknown"
+                    clean = lambda s: int(s.replace("x", "0").replace("z", "0"), 2)  # noqa: E731
+                    g3.edge(gap, dvv == "1", sbv == "1", clean(shv), clean(d), n, tfs, p)
+                prev = sample
+                continue
+            if prev_rate == 2:
+                g3.end("rate change")
+            prev_rate = rate
+            gated = None
+            if "rxvalid" in sb and val(src, "rxvalid") == "0":
+                gated = "rxvalid"
+            elif "txelecidle" in sb and val(src, "txelecidle") == "1":
+                gated = "txelecidle"
+            d, dk = val(src, "data"), val(src, "datak")
+            if gated:
+                scr.gate(gated)
+            elif any(c in "xz" for c in d + dk):
+                scr.xz_edge(*span_e)
+            else:
+                dv, kv = int(d, 2), int(dk, 2)
+                for j in range(n):
+                    scr.symbol((dv >> (8 * j)) & 0xFF, bool((kv >> j) & 1), tfs + (j * p) // n, p // n)
+        prev = sample
+    if prev_rate == 2:
+        g3.end("end of trace")
+    scr.flush()
     return fpt, scr.finish()
 
 

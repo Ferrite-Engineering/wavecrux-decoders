@@ -1,13 +1,14 @@
 # PCIe decoders (PIPE, serial line, Data Link Layer)
 
 WaveCrux protocol decoders for PCI Express Gen1/Gen2 (2.5 and 5 GT/s,
-8b/10b), shipped in one plugin library (`wcx_pcie`): two that read a PIPE
-interface, and two that read the serial line itself
+8b/10b) and, at the PIPE interface, Gen3 (8.0 GT/s, 128b/130b;
+[below](#80-gts-gen3)), shipped in one plugin library (`wcx_pcie`): two that
+read a PIPE interface, and two that read the serial line itself
 ([below](#serial-line-decoders)).
 
 | Decoder | Ids | Shows |
 |---|---|---|
-| **PCIe PIPE** | `ferrite.pcie_pipe_w8`, `_w16`, `_w32`, `_w64` | Ordered sets (TS1/TS2 with link, lane, N_FTS, rate and training control; SKP; FTS; EIOS; EIEOS), logical idle, TLP and DLLP frames, RxStatus events, symbol and framing errors |
+| **PCIe PIPE** | `ferrite.pcie_pipe_w8`, `_w16`, `_w32`, `_w64` | Ordered sets (TS1/TS2 with link, lane, N_FTS, rate and training control, and the Gen3 equalization fields; SKP; FTS; EIOS; EIEOS; SDS), logical idle, TLP and DLLP frames, RxStatus events, rate changes, symbol and framing errors |
 | **PCIe serial line** | `ferrite.pcie_serial` (symbols), `ferrite.pcie_serial_dll` (Data Link Layer) | The same two views from the 1-bit TXP or RXP of a SerDes model, plus symbol lock, 8b/10b code and disparity errors, realignment and electrical idle |
 | **PCIe Data Link Layer** | `ferrite.pcie_dll_w8`, `_w16`, `_w32`, `_w64` | Every Gen1/Gen2 DLLP (Ack, Nak, InitFC1/InitFC2/UpdateFC for P, NP and Cpl, PM_*, Vendor) with CRC-16 checks; TLPs with LCRC checks, nullified TLPs, the header name (MRd32, MWr64, CfgRd0, CplD, Msg, …), Length, TC, TD and EP, the Length check, and sequence-number tracking (replays, wrap at 4096, out-of-order errors) |
 
@@ -103,6 +104,7 @@ $dumpvars(0, tb.dut.phy.RxDataK);
 | `show_idle` | bool | `false` | PIPE | One transaction per run of logical idle symbols |
 | `max_skew` | 0 to 64 | `8` | both | Multi-lane links: how many symbols apart the lanes' copies of one ordered set may be and still line up |
 | `lane_order` | `auto`, `physical` | `auto` | both | Multi-lane links: `auto` takes the logical lane order from the TS1/TS2 Lane#, so a reversed link decodes |
+| `line_rate` | `auto` (From the rate signal), `gen3` (8.0 GT/s throughout) | `auto` | both | [8.0 GT/s](#80-gts-gen3): `auto` decodes each edge at the rate `rate` carries (2.5 GT/s when it is not bound); at 8.0 GT/s an undecided `scrambling=auto` locks to `off` for the 8b/10b side, and 128b/130b is always descrambled unless `scrambling` is `off` |
 
 ## What you see
 
@@ -166,6 +168,42 @@ contract is
   an error.
 - RxStatus names its lane: `RxStatus: SKP added (lane 2)`.
 
+## 8.0 GT/s (Gen3)
+
+The PIPE and Data Link Layer decoders follow a trace through training at
+2.5 GT/s, Recovery and equalization at 8.0 GT/s, and back, x1 to x16, from
+the PIPE 3.x/4.x 128b/130b signals. Bind, next to `data` (and `datak`, which
+stays required but is not read at 8.0 GT/s):
+
+| Signal | Width | Meaning |
+|---|---|---|
+| `rate` | 2 | PIPE Rate (0 = 2.5, 1 = 5.0, 2 = 8.0 GT/s). Each clock edge is decoded at the rate it carries |
+| `startblock` | 1 | TxStartBlock or RxStartBlock |
+| `syncheader` | 2 | TxSyncHeader or RxSyncHeader |
+| `datavalid` | 1 | TxDataValid or RxDataValid (optional; unbound means always valid) |
+| `startblock1` .. `datavalid15` | | Lane l's own, for a receive side whose lanes are skewed; unbound, lane l uses lane 0's |
+
+Without a `rate` signal, set `line_rate` to `gen3` (8.0 GT/s throughout).
+The contract is [`SPEC.md`](SPEC.md) §13. What you see at 8.0 GT/s:
+
+- `Rate 8.0 GT/s` at each change of `rate` (PIPE).
+- `TS1 ×3 link=0 lane=0 n_fts=128 gen3 EC=1` with the equalization fields:
+  `ec` (the Recovery.Equalization phase), `tx_preset`, `use_preset`, FS and
+  LF (EC = 1) or the pre-cursor, cursor and post-cursor coefficients,
+  `reject_coefficients` and `parity_ok`; `TS2`, `SDS`, `EIEOS`, `EIOS`,
+  `FTS`, and `SKP` (`SKP ×8` when an elastic buffer removed four) with the
+  `lfsr` value it carries.
+- TLP and DLLP frames (PIPE) or the full Data Link Layer decode (DLL),
+  nullified TLPs (EDB) included.
+- `Framing error: STP frame CRC or parity`, `… malformed EDB`, `… EDS not at
+  the end of a block`, `… ordered set block without EDS` and the other
+  framing errors of §13.9.
+- `Lanes aligned x4 (offsets 0,2,4,2)` and `Lanes not aligned (lane 6)` on
+  a multi-lane link; `Lane 5 differs: EIEOS, lane 0 TS1`.
+- `Data not decoded (no data stream)` for data blocks before an SDS (or
+  before the first SKP of a trace that starts in L0), and `Not decoded
+  (scrambler not synchronised)` until the first EIEOS or SKP.
+
 ## Serial line decoders
 
 `ferrite.pcie_serial` and `ferrite.pcie_serial_dll` decode one direction of
@@ -217,7 +255,11 @@ stops on a held level is lost. With a lot of jitter on a Gen1 line, set
 - Skew beyond `max_skew` is not detected as such: on back-to-back TS1/TS2 a
   lane that late can pair with the next ordered set and lose alignment at
   the first row. Raise `max_skew` for slow simulation models.
-- Gen1/Gen2 (8b/10b) only; no 128b/130b, no Gen3 equalisation TS fields.
+- 8.0 GT/s at the PIPE interface only: the serial line decoders stay
+  8b/10b, and 16.0 GT/s and faster are not decoded. At 8.0 GT/s the FTS is
+  recognised by its first symbol, TS2 symbol 6 is shown raw, the DC-balance
+  symbols of TS1/TS2 are not read, and which lane a token starts on is not
+  checked (SPEC.md §13).
 - The DLL decoder's header decode is deliberately light (name, Length, TC,
   TD, EP). It does not check ECRC and does not interpret addresses, requester
   ids or completion status; a TLP-level decoder is the place for that.

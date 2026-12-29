@@ -599,6 +599,9 @@ void pcie_dll_fe_event(void *ctx, const pcie_event *ev) {
         case PCIE_EV_UNKNOWN_OS:
         case PCIE_EV_FRAMING_LANE:
         case PCIE_EV_PAD_MISPLACED:
+        case PCIE_EV_UNKNOWN_BLOCK:
+        case PCIE_EV_FRAMING:
+        case PCIE_EV_NOT_DECODED:
             end_stretch(fe);
             pcie_fe_emit_error(fe->sink, ev);
             return;
@@ -606,6 +609,7 @@ void pcie_dll_fe_event(void *ctx, const pcie_event *ev) {
         case PCIE_EV_FTS:
         case PCIE_EV_EIOS:
         case PCIE_EV_EIEOS:
+        case PCIE_EV_SDS:
         case PCIE_EV_BREAK:
             // §8: nothing for ordered sets; §8.3: these, and a break, end a
             // stretch of coalescing DLLPs.

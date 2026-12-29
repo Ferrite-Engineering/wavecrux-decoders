@@ -1,0 +1,19 @@
+[
+{"startTime":20000,"endTime":60000,"label":"EIEOS","isError":false,"fields":{"type":"eieos","count":"1"}},
+{"startTime":20000,"endTime":60000,"label":"Lanes aligned x2 (offsets 0,0)","isError":false,"fields":{"type":"lanes_aligned","width":"2","offsets":"0,0"}},
+{"startTime":60000,"endTime":100000,"label":"EIEOS","isError":false,"fields":{"type":"eieos","count":"1"}},
+{"startTime":100000,"endTime":140000,"label":"FTS","isError":false,"fields":{"type":"fts","count":"1"}},
+{"startTime":140000,"endTime":180000,"label":"FTS","isError":false,"fields":{"type":"fts","count":"1"}},
+{"startTime":180000,"endTime":220000,"label":"TS1 link=PAD lanes=PAD,PAD n_fts=32 gen3 EC=0","isError":false,"fields":{"type":"ts1","count":"1","links":"PAD,PAD","lanes":"PAD,PAD","n_fts":"32","rate_id":"0x0E","training_control":"0x00","hot_reset":"false","disable_link":"false","loopback":"false","disable_scrambling":"false","compliance_receive":"false","ec":"0","reset_eieos_interval":"false","tx_preset":"2","use_preset":"false","pre_cursor":"0","cursor":"0","post_cursor":"0","reject_coefficients":"false","parity_ok":"true"}},
+{"startTime":220000,"endTime":260000,"label":"TS1 link=PAD lanes=PAD,PAD n_fts=32 gen3 EC=0","isError":false,"fields":{"type":"ts1","count":"1","links":"PAD,PAD","lanes":"PAD,PAD","n_fts":"32","rate_id":"0x0E","training_control":"0x00","hot_reset":"false","disable_link":"false","loopback":"false","disable_scrambling":"false","compliance_receive":"false","ec":"0","reset_eieos_interval":"false","tx_preset":"2","use_preset":"false","pre_cursor":"0","cursor":"0","post_cursor":"0","reject_coefficients":"false","parity_ok":"true"}},
+{"startTime":260000,"endTime":300000,"label":"TS2 link=0 lanes=0,1 n_fts=32 gen3","isError":false,"fields":{"type":"ts2","count":"1","links":"0,0","lanes":"0,1","n_fts":"32","rate_id":"0x0E","training_control":"0x00","hot_reset":"false","disable_link":"false","loopback":"false","disable_scrambling":"false","compliance_receive":"false","symbol6":"0x00"}},
+{"startTime":300000,"endTime":340000,"label":"SDS","isError":false,"fields":{"type":"sds"}},
+{"startTime":340000,"endTime":347500,"label":"Idle ×5","isError":false,"fields":{"type":"idle","symbols":"5"}},
+{"startTime":345000,"endTime":357500,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"length"}},
+{"startTime":355000,"endTime":407500,"label":"Idle ×40","isError":false,"fields":{"type":"idle","symbols":"40"}},
+{"startTime":405000,"endTime":442500,"label":"TLP frame seq=77 (26 symbols)","isError":false,"fields":{"type":"tlp_frame","short_label":"TLP","seq":"77","symbols":"26","end":"length"}},
+{"startTime":440000,"endTime":455000,"label":"Idle ×11","isError":false,"fields":{"type":"idle","symbols":"11"}},
+{"startTime":460000,"endTime":500000,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"12,12","lfsr":"0x5A51D6"}},
+{"startTime":500000,"endTime":535000,"label":"Idle ×28","isError":false,"fields":{"type":"idle","symbols":"28"}},
+{"startTime":540000,"endTime":580000,"label":"EIOS","isError":false,"fields":{"type":"eios"}}
+]

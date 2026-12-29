@@ -1166,8 +1166,9 @@ last known one, one transaction spanning that edge (the edge span of §4.6):
 | 2 | `Rate 8.0 GT/s` | `rate: "8.0 GT/s"`, `code: 2` |
 | 3 | `Rate 16.0 GT/s (not decoded)` | `rate: "16.0 GT/s"`, `code: 3` |
 
-Not an error. In `auto` scrambling before the lock, it is buffered as an
-edge-level transaction (§10.8 item 4).
+Not an error. It comes before anything else its edge produces. In `auto`
+scrambling before the lock, it is buffered as an edge-level transaction
+(§10.8 item 4).
 
 **Into 8.0 GT/s.** At the first edge of rate 2 or 3 after edges of rate 0 or
 1 (or at the first edge of the trace), in this order:
@@ -1181,7 +1182,10 @@ edge-level transaction (§10.8 item 4).
    emitted.
 2. An undecided `auto` scrambling locks by the undetermined rule of §5.5
    (`Scrambling: off (undetermined)`): 128b/130b traffic cannot decide the
-   8b/10b scrambling.
+   8b/10b scrambling. The notice spans the last buffered transaction (the
+   `Rate 8.0 GT/s` transaction of this edge, when `rate` is bound and
+   nothing came after it), else the last 8b/10b symbol, else the start of
+   this edge (zero length).
 3. Every lane starts this 8.0 GT/s period with no block open, its
    descrambler unsynchronised (§13.5), the link not aligned and no data
    stream (§13.8). The 8.0 GT/s side's X/Z run (§13.11) is closed.
@@ -1211,8 +1215,8 @@ block until it is complete:
 - an ordered set block (sync header `01`, value 1) whose symbol 0 is 0xAA
   is a **SKP block**: complete with the third symbol after its first 0xE1,
   or at 21 symbols if symbols 0 to 20 are all 0xAA (then an `unknown` one),
-  or at 16 symbols if a symbol other than 0xAA or 0xE1 comes first (then an
-  `unknown` one, §13.6);
+  or at 16 symbols if a symbol other than 0xAA or 0xE1 comes first (with
+  that symbol when it comes after the 16th; then an `unknown` one, §13.5);
 - every other block is complete at 16 symbols.
 
 Symbols that come while no block is open are not decoded. From the lane's
@@ -1290,7 +1294,11 @@ at 2.5 GT/s (§7), except that Link# and Lane# are `PAD` when the symbol is
 `coalesce` (§7) joins consecutive TS1s whose descrambled symbols 0 to 13 are
 identical (and, on a multi-lane link, whose `links` and `lanes` lists are,
 §12.9), likewise TS2s, and consecutive EIEOS and FTS blocks. Anything else
-between two of them ends a run, as in §7, including a SKP or SDS block.
+between two of them ends a run, as in §7: any other decoded round (a data
+round at its first token, IDL included), a SKP or SDS block, an unknown
+ordered set, a framing error, a `not_decoded` run, a break. Lane-level and
+edge-level transactions (§12.12, `block_short`, `no_block`, `rate`) and
+incomplete rounds do not.
 
 ### 13.7 Lanes (x2 to x16)
 
@@ -1359,7 +1367,11 @@ end); `lane_mismatch` the lane's block.
 The link is in one of four states: **none** (no data stream), **join** (a
 data block that comes next starts a stream), **stream**, and **eds** (an EDS
 token was the last symbols of the previous data round). It is `none` at the
-start of each 8.0 GT/s period. At each decoded round:
+start of each 8.0 GT/s period.
+
+First, a data round on which a link lane's descrambler is unsynchronised
+is not decoded (§13.10 `not_decoded`, reason `unsynced`) and the state
+becomes `none`. Otherwise, at each decoded round:
 
 | State | Ordered set round | Data round |
 |---|---|---|
@@ -1367,9 +1379,9 @@ start of each 8.0 GT/s period. At each decoded round:
 | stream | framing error `os_without_eds` (§13.9); then as from `none` | the symbols are read |
 | eds | SKP: `join`. SDS: `stream`. Other: `none`. | framing error `data_after_eds`; `none`; the round is not decoded further |
 
-A data round on which a link lane's descrambler is unsynchronised is not
-decoded either (`not_decoded`, reason `unsynced`), and the state becomes
-`none`. The ordered set round is reported in every state.
+The ordered set round is reported in every state; a TS1 or TS2 round whose
+reference lane is unsynchronised is a `not_decoded` block (reason
+`unsynced`) instead.
 
 **Tokens.** In `stream`, symbols are read as framing tokens (values
 protocol-notes.md §10.6), and a token's symbols may continue into the next
@@ -1491,7 +1503,9 @@ is `Packet truncated by rxvalid`, `by txelecidle`, `by rate change` or `by
 end of trace` (and dropped without an error on `unknown`), spanning its
 first token symbol to its last symbol read, with `symbols` the body read so
 far as §13.8 counts it (a TLP: 2 plus the symbols after its STP token; a
-DLLP: the symbols after 0xF0 0xAC); the idle run and
+DLLP: the symbols after 0xF0 0xAC). A packet is open once its token is
+complete; a token cut before its last symbol, and a TLP cut inside the EDB
+that follows it, are dropped without an error of their own. The idle run and
 the coalesced ordered set run end (§7); the data stream state becomes
 `none`. On a gap, an X/Z on the reference lane gives its `X/Z on data` run
 (§4.4), emitted when the run ends.

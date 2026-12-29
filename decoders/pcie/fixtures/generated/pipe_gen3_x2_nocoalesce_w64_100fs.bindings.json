@@ -1,0 +1,18 @@
+{
+  "decoder": "ferrite.pcie_pipe_w64",
+  "signal_bindings": {
+    "pclk": "tb.dut.pclk",
+    "data": "tb.dut.rx_data",
+    "datak": "tb.dut.rx_datak",
+    "data1": "tb.dut.rx_data1",
+    "datak1": "tb.dut.rx_datak1",
+    "startblock": "tb.dut.rx_startblock",
+    "syncheader": "tb.dut.rx_syncheader"
+  },
+  "parameters": {
+    "line_rate": "gen3",
+    "scrambling": "on",
+    "coalesce": false,
+    "show_idle": true
+  }
+}

@@ -1,0 +1,10 @@
+[
+{"startTime":8,"endTime":8,"label":"Rate 2.5 GT/s","isError":false,"fields":{"type":"rate","rate":"2.5 GT/s","code":"0"}},
+{"startTime":8,"endTime":392,"label":"TS1 ×3 link=PAD lane=PAD n_fts=64 gen2","isError":false,"fields":{"type":"ts1","count":"3","link":"PAD","lane":"PAD","n_fts":"64","rate_id":"0x0E","training_control":"0x00","hot_reset":"false","disable_link":"false","loopback":"false","disable_scrambling":"false","compliance_receive":"false"}},
+{"startTime":392,"endTime":424,"label":"EIOS","isError":false,"fields":{"type":"eios"}},
+{"startTime":424,"endTime":432,"label":"Rate 8.0 GT/s","isError":false,"fields":{"type":"rate","rate":"8.0 GT/s","code":"2"}},
+{"startTime":424,"endTime":432,"label":"Scrambling: off (undetermined)","isError":false,"fields":{"type":"scrambling_detected","mode":"off"}},
+{"startTime":424,"endTime":552,"label":"EIEOS","isError":false,"fields":{"type":"eieos","count":"1"}},
+{"startTime":552,"endTime":680,"label":"TS1 link=PAD lane=PAD n_fts=64 gen3 EC=0","isError":false,"fields":{"type":"ts1","count":"1","link":"PAD","lane":"PAD","n_fts":"64","rate_id":"0x0E","training_control":"0x00","hot_reset":"false","disable_link":"false","loopback":"false","disable_scrambling":"false","compliance_receive":"false","ec":"0","reset_eieos_interval":"false","tx_preset":"1","use_preset":"false","pre_cursor":"0","cursor":"0","post_cursor":"0","reject_coefficients":"false","parity_ok":"true"}},
+{"startTime":680,"endTime":808,"label":"EIOS","isError":false,"fields":{"type":"eios"}}
+]

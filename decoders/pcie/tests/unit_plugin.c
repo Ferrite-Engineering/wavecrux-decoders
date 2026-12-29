@@ -105,6 +105,43 @@ static void check_auto_bind_at(wcx_test *t, const wcx_manifest *m, size_t sig, c
 #define CHECK_AUTO_BIND(m, sig, aliases, suffixes) \
     check_auto_bind_at(t, (m), (sig), (aliases), (suffixes))
 
+// §13.1: after the 81 signals of §2 and §12.1, `rate` (2 bits), lane 0's
+// startblock (1), syncheader (2) and datavalid (1), then the same three
+// for each of lanes 1-15, all optional.
+WCX_TEST(manifests_declare_the_gen3_signals) {
+    WcDecoderDef defs[10];
+    size_t n = 10;
+    WCX_REQUIRE(wavecrux_decoder_register(defs, &n) == WC_DECODER_OK);
+    static const char *const g3_names[3] = {"startblock", "syncheader", "datavalid"};
+    static const unsigned g3_widths[3] = {1u, 2u, 1u};
+    for (size_t i = 0; i < 8; i++) {
+        wcx_manifest m;
+        wcx_error err = {{0}};
+        WCX_REQUIRE(wcx_manifest_parse(&m, defs[i].manifest_json, &err));
+        for (unsigned g = 0; g < 4u + 15u * 3u && 81u + g < m.signal_count; g++) {
+            const size_t s = 81u + g;
+            char name[32] = {0};
+            char want[32] = {0};
+            unsigned width = 2u;
+            if (g == 0) {
+                WCX_IGNORE(wcx_str_format(want, sizeof want, "rate"));
+            } else if (g < 4u) {
+                WCX_IGNORE(wcx_str_format(want, sizeof want, "%s", g3_names[g - 1u]));
+                width = g3_widths[g - 1u];
+            } else {
+                const unsigned lane = 1u + (g - 4u) / 3u;
+                WCX_IGNORE(
+                    wcx_str_format(want, sizeof want, "%s%u", g3_names[(g - 4u) % 3u], lane));
+                width = g3_widths[(g - 4u) % 3u];
+            }
+            WCX_IGNORE(wcx_manifest_text(&m, m.signals[s].name, name, sizeof name));
+            WCX_CHECK_STR_EQ(name, want);
+            WCX_CHECK(m.signals[s].optional);
+            WCX_CHECK_EQ_U64(m.signals[s].bit_width, width);
+        }
+    }
+}
+
 WCX_TEST(manifests_declare_the_spec_signals_and_parameters) {
     WcDecoderDef defs[10];
     size_t n = 10;
@@ -116,8 +153,9 @@ WCX_TEST(manifests_declare_the_spec_signals_and_parameters) {
         wcx_error err = {{0}};
         WCX_REQUIRE(wcx_manifest_parse(&m, defs[i].manifest_json, &err));
         // §2 and §12.1: lane 0's six, then five optional ones for each of
-        // lanes 1-15.
-        WCX_CHECK_EQ_U64(m.signal_count, 6u + 15u * 5u);
+        // lanes 1-15; then §13.1: rate and lane 0's three 8.0 GT/s signals,
+        // then three for each of lanes 1-15.
+        WCX_CHECK_EQ_U64(m.signal_count, 6u + 15u * 5u + 4u + 15u * 3u);
         for (size_t s = 0; s < 6 && s < m.signal_count; s++) {
             char name[32] = {0};
             WCX_IGNORE(wcx_manifest_text(&m, m.signals[s].name, name, sizeof name));
@@ -155,8 +193,14 @@ WCX_TEST(manifests_declare_the_spec_signals_and_parameters) {
         CHECK_AUTO_BIND(&m, 3, "rx_active,rx_valid", "_rx_valid,_rxvalid,_rx_active");
         // §3 parameters: both have scrambling and sample_point (enums with
         // labels), coalesce (bool, default true; §7, §8.3), max_skew (int)
-        // and lane_order (enum, §12.1); only the PIPE decoder has show_idle.
-        WCX_CHECK_EQ_U64(m.param_count, k_expected[i].dll ? 5u : 6u);
+        // and lane_order (enum, §12.1), line_rate (enum, §13.1); only the PIPE
+        // decoder has show_idle.
+        WCX_CHECK_EQ_U64(m.param_count, k_expected[i].dll ? 6u : 7u);
+        const size_t lr = wcx_manifest_find_param(&m, "line_rate");
+        WCX_REQUIRE(lr != WCX_JSON_NONE);
+        WCX_CHECK_EQ_U64(m.params[lr].kind, WCX_PARAM_ENUM);
+        WCX_CHECK(m.params[lr].enum_labels != WCX_JSON_NONE);
+        WCX_CHECK(wcx_jdoc_string_equals(&m.doc, m.params[lr].default_value, "auto"));
         const size_t ms = wcx_manifest_find_param(&m, "max_skew");
         const size_t lo = wcx_manifest_find_param(&m, "lane_order");
         WCX_REQUIRE(ms != WCX_JSON_NONE && lo != WCX_JSON_NONE);
@@ -557,6 +601,7 @@ int main(void) {
     wcx_test t = WCX_TEST_INIT;
     WCX_RUN(&t, ten_decoders_register_in_spec_order);
     WCX_RUN(&t, manifests_declare_the_spec_signals_and_parameters);
+    WCX_RUN(&t, manifests_declare_the_gen3_signals);
     WCX_RUN(&t, symbol_times_use_the_measured_period);
     WCX_RUN(&t, lane_times_floor_an_uneven_period);
     WCX_RUN(&t, packets_start_at_every_byte_lane);

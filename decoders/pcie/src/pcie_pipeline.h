@@ -80,8 +80,35 @@ typedef enum pcie_event_kind {
     PCIE_EV_UNKNOWN_OS,    // u.symbol: the symbol that did not fit
     PCIE_EV_FRAMING_LANE,  // u.lane_sym: STP or SDP at a position a packet cannot start (§12.10)
     PCIE_EV_PAD_MISPLACED, // u.lane_sym: PAD outside a packet that is not row fill (§12.10)
-    PCIE_EV_BREAK          // gating, X/Z or end of stream: nothing is pending any more
+    PCIE_EV_BREAK,         // gating, X/Z or end of stream: nothing is pending any more
+    // 8.0 GT/s only (§13; pcie_gen3.c)
+    PCIE_EV_SDS,           // no payload
+    PCIE_EV_UNKNOWN_BLOCK, // u.symbol: symbol 0 of an ordered set block that is not recognised
+    PCIE_EV_FRAMING,       // u.framing (§13.9)
+    PCIE_EV_NOT_DECODED    // u.not_decoded (§13.10)
 } pcie_event_kind;
+
+// §13.9: why a data stream ended.
+typedef enum pcie_framing_reason {
+    PCIE_FR_SYNC_HEADER,
+    PCIE_FR_SYNC_HEADER_LANES,
+    PCIE_FR_TOKEN,
+    PCIE_FR_SDP,
+    PCIE_FR_STP_CRC,
+    PCIE_FR_STP_LENGTH,
+    PCIE_FR_EDB_ALONE,
+    PCIE_FR_EDB_MALFORMED,
+    PCIE_FR_EDS_POSITION,
+    PCIE_FR_OS_WITHOUT_EDS,
+    PCIE_FR_DATA_AFTER_EDS
+} pcie_framing_reason;
+
+// §13.10: why 8.0 GT/s blocks or edges were not decoded.
+typedef enum pcie_nd_reason {
+    PCIE_ND_NO_STREAM, // data blocks with no data stream (counts blocks)
+    PCIE_ND_UNSYNCED,  // a lane's descrambler is not synchronised (counts blocks)
+    PCIE_ND_SIGNALS    // startblock or syncheader not bound (counts edges)
+} pcie_nd_reason;
 
 typedef enum pcie_trunc_by {
     PCIE_TRUNC_STP,
@@ -89,8 +116,10 @@ typedef enum pcie_trunc_by {
     PCIE_TRUNC_COM,
     PCIE_TRUNC_RXVALID,
     PCIE_TRUNC_TXELECIDLE,
-    PCIE_TRUNC_ELECIDLE,    // serial line: electrical idle (§11.3)
-    PCIE_TRUNC_END_OF_TRACE // §10.6
+    PCIE_TRUNC_ELECIDLE,     // serial line: electrical idle (§11.3)
+    PCIE_TRUNC_END_OF_TRACE, // §10.6
+    PCIE_TRUNC_RATE,         // a change into or out of 8.0 GT/s (§13.2)
+    PCIE_TRUNC_FRAMING       // an 8.0 GT/s framing error (§13.9)
 } pcie_trunc_by;
 
 typedef enum pcie_break_reason {
@@ -98,11 +127,13 @@ typedef enum pcie_break_reason {
     PCIE_BREAK_TXELECIDLE, // txelecidle sampled 1 (§4.3)
     PCIE_BREAK_ELECIDLE,   // serial line went to electrical idle (§11.3): gating, by another name
     PCIE_BREAK_UNKNOWN,    // X or Z on data/datak (§4.4): an open packet is dropped silently
-    PCIE_BREAK_FLUSH       // end of stream
+    PCIE_BREAK_FLUSH,      // end of stream
+    PCIE_BREAK_RATE        // a change into or out of 8.0 GT/s (§13.2): gating, by another name
 } pcie_break_reason;
 
 typedef struct pcie_ts {
-    bool ts2;                   // symbol 6 was 0x45 (else 0x4A)
+    bool ts2;                   // symbol 6 was 0x45 (else 0x4A); at 8.0 GT/s symbol 0 was 0x2D
+    bool gen3;                  // an 8.0 GT/s TS (§13.5): syms[0..12] are symbols 1-13, the rest 0
     uint8_t syms[PCIE_TS_BODY]; // symbols 1..15 (syms[0] = Link#, ... syms[5] = identifier)
     uint16_t kmask;             // bit i set: syms[i] was a K symbol (PAD)
     pcie_os_lanes lanes;        // the other lanes' Link# and Lane# (§12.9)
@@ -117,6 +148,7 @@ typedef struct pcie_packet {
     uint32_t crc32_before_tail;   // CRC-32 register over body[0..length-4), valid when length >= 4
     bool crc_valid;               // SPEC.md §5.5: END-terminated, a DLLP with good CRC-16 or a
                                   // TLP with good LCRC (and a valid length)
+    bool gen3;                    // framed at 8.0 GT/s: ended by its length, not END (§13.8)
 } pcie_packet;
 
 typedef struct pcie_event {
@@ -141,8 +173,22 @@ typedef struct pcie_event {
             uint8_t symbol;
             uint8_t lane; // physical
         } lane_sym;
+        struct {
+            pcie_framing_reason reason;
+            uint8_t symbol;  // _TOKEN, _SDP, _STP_CRC, _EDB_*
+            uint16_t length; // _STP_LENGTH
+            uint8_t sh;      // _SYNC_HEADER*
+            uint8_t lane;    // physical, _SYNC_HEADER* with more than one lane bound
+            bool has_lane;
+        } framing;
+        struct {
+            pcie_nd_reason reason;
+            uint64_t count; // blocks, or edges for PCIE_ND_SIGNALS
+        } not_decoded;
     } u;
     pcie_os_lanes lanes; // PCIE_EV_SKP: per-lane SKP counts (§12.9)
+    bool gen3;           // 8.0 GT/s (§13): SKP, TRUNCATED and the ordered set texts differ
+    uint32_t lfsr;       // PCIE_EV_SKP at 8.0 GT/s: the LFSR field (§13.5)
 } pcie_event;
 
 typedef void (*pcie_event_fn)(void *ctx, const pcie_event *ev);

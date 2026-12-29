@@ -26,9 +26,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import pcie_fixture_lib as L  # noqa: E402
+import pcie_gen3_lib as G3  # noqa: E402
 import pcie_multilane_lib as M  # noqa: E402
 from pcie_fixture_lib import (COM, EDB, EIE, END, FTS, IDL, PAD, SDP, SKP, STP,  # noqa: E402
-                              Clocking, Dllp, Stream, Tlp, VcdNames)
+                              Clocking, Dllp, Stream, Tlp, Tx, VcdNames)
 
 FIXTURES_DIR = os.path.join(os.path.dirname(HERE), "fixtures")
 GENERATED = os.path.join(FIXTURES_DIR, "generated")
@@ -3333,6 +3334,405 @@ def make_ml(fx: MlFixture) -> dict[str, str]:
             f"{fx.name}.expected.json": L.canonical(txs, fpt)}
 
 
+# ── 8.0 GT/s, 128b/130b (SPEC §13) ───────────────────────────────────────────
+
+@dataclass
+class G3Build:
+    link: G3.G3Link
+    plan: G3.Plan = field(default_factory=G3.Plan)
+    pre: Stream | None = None       # x1 8b/10b symbols before 8.0 GT/s
+    post: Stream | None = None      # and after
+    pre_rate: int = 0
+    pre_scrambling: str | None = None   # the 8b/10b side's settled mode, if not params'
+
+
+@dataclass
+class G3Fixture:
+    name: str
+    proves: str
+    decoder: str
+    n: int
+    lanes: int
+    build: object
+    clk: Clocking
+    names: G3.Names3 = field(default_factory=G3.Names3)
+    params: dict = field(default_factory=dict)
+
+
+def gen3(name: str, proves: str, kind: str, n: int, lanes: int, clk: Clocking,
+         names: G3.Names3 | None = None, params: dict | None = None):
+    def wrap(fn):
+        FIXTURES.append(G3Fixture(name, proves, f"ferrite.pcie_{kind}_w{8 * n}", n, lanes, fn, clk,
+                                  names or G3.Names3(), params or {}))
+        return fn
+    return wrap
+
+
+def make_gen3(fx: G3Fixture) -> dict[str, str]:
+    b: G3Build = fx.build(fx)
+    edges: list[G3.TraceEdge] = []
+    g1_pre = g1_post = None
+    if b.pre is not None:
+        b.pre.finish()
+        g1_pre = L.build_edges(b.pre)
+        edges += [G3.TraceEdge(b.pre_rate, g1=e) for e in g1_pre]
+    k0 = len(edges)
+    g3 = G3.layout_lanes(b.link, fx.n, b.plan)
+    if not fx.names.datavalid:
+        # The decoder cannot see a datavalid it is not given.
+        assert all(e.dv for lane in g3 for e in lane), f"{fx.name}: datavalid 0 but not bound"
+    for k in range(len(g3[0])):
+        edges.append(G3.TraceEdge(2, lanes=[g3[l][k] for l in range(b.link.w)]))
+    k1 = len(edges)
+    if b.post is not None:
+        b.post.finish()
+        g1_post = L.build_edges(b.post)
+        edges += [G3.TraceEdge(0, g1=e) for e in g1_post]
+    G3.assign_times(edges, fx.clk)
+    tr, sigs = G3.write_vcd3(edges, fx.lanes, fx.n, fx.clk, fx.names)
+    G3.check_host(edges, tr, sigs, fx.lanes, fx.n, fx.names, fx.name)
+
+    ex = G3.Expect3(edges, b.link, fx.n, fx.decoder, fx.params, fx.names.rate, fx.lanes)
+    segments: list[tuple] = []
+    mode = fx.params.get("scrambling", "auto")
+    if g1_pre is not None:
+        p1 = dict(fx.params)
+        p1["scrambling"] = b.pre_scrambling or mode
+        txs = L.expected(b.pre, g1_pre, fx.decoder, p1)
+        segments.append(("g1", txs))
+    if mode == "auto" and b.pre_scrambling is not None:
+        # SPEC §13.2 step 2: the undetermined notice spans the Rate 8.0 GT/s
+        # transaction of the first 8.0 GT/s edge.
+        assert fx.names.rate
+        s, e = ex.edge_span(k0)
+        segments.append(("g1", [Tx(s, e, "Scrambling: off (undetermined)", False,
+                                   [("type", "scrambling_detected"), ("mode", "off")])]))
+    elif mode == "auto" and g1_pre is None:
+        s = edges[k0].tfs
+        if fx.names.rate:
+            s, e = ex.edge_span(k0)
+        else:
+            e = s
+        segments.append(("g1", [Tx(s, e, "Scrambling: off (undetermined)", False,
+                                   [("type", "scrambling_detected"), ("mode", "off")])]))
+    segments.append(("g3", k0, k1, "rate change" if b.post is not None else "end of trace"))
+    if g1_post is not None:
+        p2 = dict(fx.params)
+        p2["scrambling"] = "off" if mode == "auto" else mode
+        segments.append(("g1", L.expected(b.post, g1_post, fx.decoder, p2)))
+    txs = ex.run(segments)
+    paths = {lg: tr.paths[lg] for lg, _, _ in sigs}
+    fpt = L.fs_per_tick(*fx.clk.timescale)
+    return {f"{fx.name}.vcd": tr.text,
+            f"{fx.name}.bindings.json": L.bindings_json(fx.decoder, paths, fx.params),
+            f"{fx.name}.expected.json": L.canonical(txs, fpt)}
+
+
+def g3_training(lk: G3.G3Link, eq: bool = True) -> None:
+    """Recovery at 8.0 GT/s (protocol-notes §10.8): EIEOS, TS1 through the
+    equalization phases, TS2, SDS."""
+    lk.os("eieos")
+    lk.os("ts1", ec=0, preset=4)
+    lk.os("ts1", ec=0, preset=4)
+    if eq:
+        lk.os("eieos")
+        for _ in range(3):
+            lk.os("ts1", ec=1, preset=7, c7=24, c8=8)            # phase 1: FS 24, LF 8
+        lk.os("ts1", ec=2, preset=5, use_preset=True)           # phase 2: request preset 5
+        lk.os("ts1", ec=2, preset=5, use_preset=True)
+        lk.os("ts1", ec=3, c7=3, c8=17, post=4, reject=True)    # phase 3: coefficients rejected
+        lk.os("ts1", ec=3, c7=3, c8=17, post=4, reject=True, bad_parity=True)
+        # Symbols 14/15 used for DC balance are not read (SPEC §13.5): this
+        # coalesces with the next one.
+        lk.os("ts1", ec=0, preset=4, dc=(0x20, 0x08))
+        lk.os("ts1", ec=0, preset=4)
+    for _ in range(4):
+        lk.os("ts2", symbol6=0x00)
+    lk.os("sds")
+
+
+def g3_dl_traffic(st: "G3.Stream3", seq: Seq) -> None:
+    st.idl(5)
+    for d in (Dllp("initfc1_p", vc=0, hdr=32, data=1008), Dllp("initfc1_np", vc=0, hdr=32, data=1),
+              Dllp("initfc1_cpl", vc=0, hdr=0, data=0)):
+        st.dllp(d)
+    st.idl(3)
+    st.tlp(Tlp("MWr32", seq(), length_dw=1, rng_seed=201))
+    st.dllp(Dllp("ack", seq=7))
+    st.tlp(Tlp("MRd64", seq(), length_dw=4, tc=2, rng_seed=202))
+    st.tlp(Tlp("CplD", seq(), length_dw=3, rng_seed=203), lcrc="invert")   # nullified, EDB
+    st.idl(1)
+
+
+@gen3("pipe_gen3_x1_training_w16_1ps",
+      "Gen1 x1 then Recovery to 8.0 GT/s: rate transactions, TS1 equalization phases (EC, FS/LF, presets, "
+      "coefficients, reject, parity), DC balance ignored, TS2, SDS, frames, SKP 12 and 8, back to 2.5 GT/s",
+      "pipe", 2, 1, Clocking((1, "ps"), period=2000),
+      params={"scrambling": "on"})
+def _(fx: G3Fixture) -> G3Build:
+    pre = Stream(2, scrambled=True)
+    for _ in range(4):
+        pre.ts("ts1", link=0, lane=0, n_fts=128, rate=0x0E)
+    for _ in range(4):
+        pre.ts("ts2", link=0, lane=0, n_fts=128, rate=0x0E)
+    pre.idle(16)
+    pre.eios()
+    lk = G3.G3Link(1)
+    g3_training(lk)
+    seq = Seq(0)
+    g3_dl_traffic(lk.stream, seq)
+    lk.data()
+    lk.os("skp")
+    # A TLP that runs from one data block into the next.
+    lk.stream.idl(9)
+    lk.stream.tlp(Tlp("MWr64", seq(), length_dw=6, rng_seed=204))
+    lk.data()
+    lk.os("skp", n_aa=8)
+    lk.stream.dllp(Dllp("updatefc_p", vc=0, hdr=10, data=200))
+    lk.data()
+    lk.os("eios")
+    post = Stream(2, scrambled=True)
+    for _ in range(2):
+        post.ts("ts1", link=0, lane=0, n_fts=128, rate=0x0E)
+    return G3Build(lk, G3.Plan(dv_every=8), pre=pre, post=post)
+
+
+@gen3("dll_gen3_x1_w32_10ps",
+      "line_rate=gen3 on the DLL decoder: auto locks off at the first edge, InitFC triplets and DLLP runs "
+      "coalesce, TLP checks (LCRC, nullified, sequence), a SKP does not end a run, EIOS does",
+      "dll", 4, 1, Clocking((10, "ps"), period=400),
+      names=G3.Names3(rate=False), params={"line_rate": "gen3"})
+def _(fx: G3Fixture) -> G3Build:
+    lk = G3.G3Link(1)
+    g3_training(lk, eq=False)
+    st = lk.stream
+    seq = Seq(4090)
+    st.idl(2)
+    for _ in range(2):
+        for d in (Dllp("initfc1_p", vc=0, hdr=32, data=1008), Dllp("initfc1_np", vc=0, hdr=32, data=1),
+                  Dllp("initfc1_cpl", vc=0, hdr=0, data=0)):
+            st.dllp(d)
+    for d in (Dllp("initfc2_np", vc=0, hdr=32, data=1), Dllp("initfc2_p", vc=0, hdr=32, data=1008),
+              Dllp("initfc2_cpl", vc=0, hdr=0, data=0)):
+        st.dllp(d)
+    for _ in range(3):
+        st.dllp(Dllp("updatefc_p", vc=0, hdr=10, data=200))
+    lk.data()
+    lk.os("skp")
+    st.dllp(Dllp("updatefc_p", vc=0, hdr=10, data=200))        # the run goes on across the SKP
+    st.tlp(Tlp("MWr32", seq(), length_dw=1, rng_seed=211))
+    st.tlp(Tlp("MRd32", seq(), length_dw=1, rng_seed=212))
+    st.tlp(Tlp("MWr32", seq(), length_dw=2, rng_seed=213), lcrc="bad")
+    st.tlp(Tlp("CplD", seq(), length_dw=1, rng_seed=214), lcrc="invert")
+    st.tlp(Tlp("MWr32", 4090, length_dw=1, rng_seed=215))       # a replay
+    st.tlp(Tlp("MWr32", 100, length_dw=1, rng_seed=216))        # a sequence error
+    st.dllp(Dllp("ack", seq=99))
+    st.dllp(Dllp("ack", seq=99))
+    st.dllp(Dllp("nak", seq=5), crc=b"\x00\x00")
+    lk.data()
+    lk.os("eios")
+    return G3Build(lk, G3.Plan(dv_every=16))
+
+
+@gen3("pipe_gen3_framing_x1_w8_1ns",
+      "framing errors (token, SDP, STP frame CRC, STP length, EDB alone and malformed, EDS position, "
+      "ordered set without EDS with a TLP open, data after EDS, sync header), no-stream runs, rejoin "
+      "at SKP, unknown OS, block cut short, symbols outside a block",
+      "pipe", 1, 1, Clocking((1, "ns"), period=8),
+      names=G3.Names3(rate=False), params={"line_rate": "gen3", "scrambling": "on", "show_idle": True})
+def _(fx: G3Fixture) -> G3Build:
+    lk = G3.G3Link(1)
+    st = lk.stream
+    seq = Seq(0)
+    g3_training(lk, eq=False)
+    st.idl(2)
+    st.bad_token(0x12)                    # not a framing token
+    lk.data()
+    lk.data()                             # no data stream: not decoded
+    lk.os("skp")                          # join
+    st.idl(3)
+    st.bad_sdp(0x13)
+    lk.data()
+    lk.os("skp")
+    st.bad_stp_crc(6, 5)
+    lk.data()
+    lk.os("skp")
+    st.short_stp(3, 9)
+    lk.data()
+    lk.os("skp")
+    st.idl(4)
+    st.edb_alone()
+    lk.data()
+    lk.os("skp")
+    st.tlp_bad_edb(Tlp("MWr32", seq(), length_dw=1, rng_seed=221), 0x33)
+    lk.data()
+    lk.os("skp")
+    st.idl(2)
+    st.eds_early()
+    lk.data()
+    lk.os("skp")
+    st.idl(6)
+    st.tlp_cut(Tlp("MRd32", seq(), length_dw=1, rng_seed=222), 10)   # ends the block: the OS cuts it
+    lk.data(eds=False)
+    lk.os("unknown", symbols=[0x99] + [0] * 15)
+    lk.os("sds")
+    st.tlp(Tlp("MWr32", seq(), length_dw=1, rng_seed=223))
+    lk.data()                             # ends with EDS
+    lk.stream.idl(1)
+    lk.data(eds=False)                    # a data block right after EDS
+    lk.os("sds")
+    st.idl(2)
+    lk.data(eds=False)
+    lk.bad_sync(3)                        # in a stream
+    lk.os("skp")
+    lk.os("eios")
+    plan = G3.Plan(before={(None, len(lk.blocks) - 1): [("short", 3)],
+                           (None, len(lk.blocks) - 2): [("garbage", 5)]})
+    return G3Build(lk, plan)
+
+
+@gen3("pipe_gen3_midstream_x1_w16_10ps",
+      "a trace that starts in L0 at 8.0 GT/s: not decoded until a SKP syncs the scrambler, join after it, "
+      "auto locks off at the first edge, a TLP cut by rxvalid and one dropped by X/Z, coalesced EIEOS",
+      "pipe", 2, 1, Clocking((10, "ps"), period=200),
+      names=G3.Names3(rxvalid=True))
+def _(fx: G3Fixture) -> G3Build:
+    lk = G3.G3Link(1)
+    lk.preroll(37)
+    st = lk.stream
+    seq = Seq(300)
+    st.idl(7)
+    st.tlp(Tlp("MWr32", seq(), length_dw=4, rng_seed=231))
+    lk.data()
+    lk.os("skp")                          # syncs the descrambler, then join
+    st.dllp(Dllp("ack", seq=299))
+    st.tlp(Tlp("MRd32", seq(), length_dw=1, rng_seed=232))
+    st.idl(9)
+    first_cut = len(lk.blocks)
+    st.tlp(Tlp("MWr32", seq(), length_dw=8, rng_seed=233))   # runs into the next block: rxvalid cuts it
+    lk.data()
+    lk.os("skp")
+    st.idl(1)
+    xz_at = len(lk.blocks)
+    st.tlp(Tlp("MWr64", seq(), length_dw=8, rng_seed=234))   # dropped by X/Z
+    lk.data()
+    lk.os("skp")
+    st.dllp(Dllp("updatefc_np", vc=0, hdr=3, data=0))
+    lk.data()
+    lk.os("eieos")
+    lk.os("eieos")
+    lk.os("eios")
+    plan = G3.Plan(dv_every=8, before={(None, first_cut + 1): [("gap", "rxvalid", 3)],
+                                       (None, xz_at + 1): [("gap", "unknown", 2)]})
+    return G3Build(lk, plan)
+
+
+@gen3("pipe_gen3_auto_lock_x1_w8_1ns",
+      "auto scrambling undecided at 2.5 GT/s locks off at the rate change, spanning Rate 8.0 GT/s; "
+      "unscrambled 8b/10b training before it",
+      "pipe", 1, 1, Clocking((1, "ns"), period=8))
+def _(fx: G3Fixture) -> G3Build:
+    pre = Stream(1, scrambled=False)
+    for _ in range(3):
+        pre.ts("ts1", link=None, lane=None, n_fts=64, rate=0x0E)
+    pre.eios()
+    lk = G3.G3Link(1)
+    lk.os("eieos")
+    lk.os("ts1", link=None, lane=None, n_fts=64, ec=0, preset=1)
+    lk.os("eios")
+    return G3Build(lk, pre=pre, pre_scrambling="off")
+
+
+@gen3("pipe_gen3_x4_skew_w16_1ps",
+      "x4 at 8.0 GT/s with per-lane startblock/syncheader/datavalid and skew 0,2,4,2: lock with those "
+      "offsets, TS lists, striped frames, a SKP 4 symbols short on lane 2 moves its offset silently",
+      "pipe", 2, 4, Clocking((1, "ps"), period=2000),
+      names=G3.Names3(rate=False, lane_sideband=True), params={"line_rate": "gen3", "scrambling": "on"})
+def _(fx: G3Fixture) -> G3Build:
+    lk = G3.G3Link(4)
+    g3_training(lk, eq=False)
+    st = lk.stream
+    seq = Seq(10)
+    g3_dl_traffic(st, seq)
+    st.tlp(Tlp("MWr32", seq(), length_dw=16, rng_seed=241))
+    lk.data()
+    lk.os("skp", per_lane=lambda l: {"n_aa": 8} if l == 2 else None)
+    st.dllp(Dllp("updatefc_cpl", vc=0, hdr=64, data=768))
+    st.tlp(Tlp("CplD", seq(), length_dw=2, rng_seed=242))
+    lk.data()
+    lk.os("skp")
+    st.idl(4)
+    lk.data()
+    lk.os("eios")
+    return G3Build(lk, G3.Plan(skew={1: 1, 2: 2, 3: 1}, dv_every=8))
+
+
+@gen3("pipe_gen3_x8_loss_w32_10ps",
+      "x8 at 8.0 GT/s: lane_mismatch (lane 5 sends EIEOS for a TS1), a block lost on lane 6 is lane_skew "
+      "(lane 6) and a break, re-lock, data striped over 8 lanes",
+      "pipe", 4, 8, Clocking((10, "ps"), period=400),
+      names=G3.Names3(rate=False, rxvalid=True), params={"line_rate": "gen3", "scrambling": "on"})
+def _(fx: G3Fixture) -> G3Build:
+    lk = G3.G3Link(8)
+    lk.os("eieos")
+    lk.os("ts1", ec=0, preset=4)
+    lk.os("ts1", ec=0, preset=4, per_lane=lambda l: {"kind": "eieos"} if l == 5 else None)
+    lk.os("ts1", ec=0, preset=4)
+    lk.os("ts2")
+    lk.os("ts2")
+    lk.os("sds")
+    st = lk.stream
+    seq = Seq(50)
+    g3_dl_traffic(st, seq)
+    lk.data()
+    lost = len(lk.blocks)
+    lk.os("skp")                          # lane 6 loses this one
+    lk.os("eieos")
+    lk.os("ts1", ec=0, preset=4)
+    lk.os("ts2")
+    lk.os("sds")
+    st.tlp(Tlp("MRd64", seq(), length_dw=1, rng_seed=251))
+    st.dllp(Dllp("ack", seq=51))
+    lk.data()
+    lk.os("eios")
+    return G3Build(lk, G3.Plan(dv_every=16, before={(6, lost): [("drop", "rxvalid")]}))
+
+
+@gen3("pipe_gen3_x2_nocoalesce_w64_100fs",
+      "x2 at 64 bits (two edges per block): coalesce=false, show_idle, FTS recognised by symbol 0, "
+      "PAD Link#/Lane# (0xF7) in the lists, idle runs across data blocks",
+      "pipe", 8, 2, Clocking((100, "fs"), period=20000),
+      names=G3.Names3(rate=False, datavalid=False),
+      params={"line_rate": "gen3", "scrambling": "on", "coalesce": False, "show_idle": True})
+def _(fx: G3Fixture) -> G3Build:
+    lk = G3.G3Link(2)
+    lk.os("eieos")
+    lk.os("eieos")
+    lk.os("fts")
+    lk.os("fts")
+    lk.os("ts1", link=None, lane=None, n_fts=32, ec=0, preset=2)
+    lk.os("ts1", link=None, lane=None, n_fts=32, ec=0, preset=2)
+    lk.os("ts2", n_fts=32)
+    lk.os("sds")
+    st = lk.stream
+    st.idl(5)
+    st.dllp(Dllp("pm_enter_l1"))
+    st.idl(40)                             # an idle run across two data blocks
+    st.tlp(Tlp("MWr32", 77, length_dw=2, rng_seed=261))
+    lk.data()
+    lk.os("skp")
+    st.idl(3)
+    lk.data()
+    lk.os("eios")
+    return G3Build(lk, G3.Plan(tail=0))   # datavalid is not bound: no idle edges
+
+
+def make(fx: Fixture) -> dict[str, str]:
+    if isinstance(fx, G3Fixture):
+        return make_gen3(fx)
+    return make_8b10b(fx)
+
+
 # ── generation ───────────────────────────────────────────────────────────────
 
 def make_serial(fx: SerialFixture) -> dict[str, str]:
@@ -3354,7 +3754,7 @@ def make_serial(fx: SerialFixture) -> dict[str, str]:
             f"{fx.name}.expected.json": L.canonical(txs, fpt)}
 
 
-def make(fx: Fixture) -> dict[str, str]:
+def make_8b10b(fx: Fixture) -> dict[str, str]:
     if isinstance(fx, SerialFixture):
         return make_serial(fx)
     if isinstance(fx, LinkFixture):
@@ -3420,6 +3820,7 @@ def main() -> int:
     ap.add_argument("--out", default=GENERATED, help="output directory (default: fixtures/generated)")
     args = ap.parse_args()
     print(f"protocol self-check: {len(L.self_check())} known answers OK")
+    print(f"Gen3 self-check: {len(G3.run_self_check())} known answers OK")
     if args.list:
         for fx in FIXTURES:
             print(f"{fx.name:42s} {fx.decoder:22s} {fx.proves}")

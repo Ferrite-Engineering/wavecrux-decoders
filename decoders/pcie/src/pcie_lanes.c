@@ -1240,6 +1240,27 @@ void pcie_lanes_free(pcie_lanes *ln) {
     }
 }
 
+unsigned pcie_lanes_link(const pcie_lanes *ln, uint8_t link[PCIE_MAX_LANES]) {
+    if (!ln->decided) {
+        return 0;
+    }
+    const unsigned w = ln->width < PCIE_MAX_LANES ? ln->width : PCIE_MAX_LANES;
+    memcpy(link, ln->link, w);
+    return w;
+}
+
+bool pcie_lanes_restart(pcie_lanes *ln) {
+    wcx_decoder *d = ln->d;
+    pcie_detector *det = ln->det;
+    const unsigned bound = ln->bound;
+    const unsigned n = ln->n;
+    const unsigned max_skew = (unsigned)ln->max_skew;
+    const bool order_auto = ln->order_auto;
+    const bool dll = ln->dll;
+    pcie_lanes_free(ln);
+    return pcie_lanes_init(ln, d, det, bound, n, max_skew, order_auto, dll);
+}
+
 void pcie_lanes_edge(pcie_lanes *ln, const pcie_lane_in *in, uint64_t edge_fs, uint64_t period_fs) {
     if (ln->failed) {
         return;

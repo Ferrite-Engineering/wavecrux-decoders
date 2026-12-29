@@ -116,4 +116,13 @@ void pcie_detector_emit(pcie_detector *det, uint64_t start_fs, uint64_t end_fs, 
 void pcie_detector_end_of_trace(pcie_detector *det);
 void pcie_detector_finish(pcie_detector *det, uint64_t now_fs);
 
+// 8.0 GT/s (SPEC.md §13.2): at the change into it, an undecided `auto`
+// locks by the undetermined rule (`now_fs` spans the notice when nothing
+// was buffered and no symbol decoded).
+void pcie_detector_settle(pcie_detector *det, uint64_t now_fs);
+
+// An event from the 8.0 GT/s decoder (pcie_gen3.c), to the winning
+// pipeline's front end (every front end before the lock).
+void pcie_detector_event(pcie_detector *det, const pcie_event *ev);
+
 #endif // PCIE_DETECTOR_H
