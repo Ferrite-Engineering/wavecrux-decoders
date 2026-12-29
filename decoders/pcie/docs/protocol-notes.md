@@ -1,4 +1,4 @@
-# PCIe protocol notes (Gen1/Gen2, 8b/10b)
+# PCIe protocol notes (Gen1/Gen2, 8b/10b; Gen3, 128b/130b in §10)
 
 The protocol facts both the decoders and the fixture generator rely on, with
 known-answer vectors. Every CRC and scrambler vector here was verified by
@@ -322,3 +322,177 @@ data does not: D10.2 inverts to D21.5, which is how a receiver notices
 **Line rates.** 2.5 GT/s (Gen1): one bit every 400 ps. 5.0 GT/s (Gen2):
 200 ps. A waveform needs a timescale of 100 ps or finer for Gen2 bits to
 land on whole ticks; 1 ps or 10 ps is normal for SerDes models.
+
+## 10. 8.0 GT/s (Gen3, 128b/130b) at the PIPE interface
+
+Sources: the PCI Express Base Specification 3.0 (§4.2.2, Physical Layer
+128b/130b encoding) and the PHY Interface for PCI Express (PIPE)
+specification 3.0 and 4.x, which Intel publishes openly. Facts that a
+public, Apache-2.0 Gen3 implementation also exercises against real
+hardware are marked **(hw)**: the soft-pcie-root project on GitHub, whose
+Gen3 x1 to x4 root port enumerates and runs an NVMe drive at
+8.0 GT/s (`experiments/gen3/`: `gen3_scrambler.sv`, `gen3_stp.sv`,
+`gen3_training_tx.sv`, `gen3_recovery_tx.sv`, `gen3_tx_schedule.sv`,
+`gen3_stream_buffered_rx.sv`). They are citations, not dependencies; no
+code is taken from them. Readings no public source settles are marked
+**(reading)** and are listed in SPEC.md §13 as out of scope or as not
+checked.
+
+### 10.1 PIPE signals (PIPE 3.0 and 4.x)
+
+| Signal | Width | Meaning |
+|---|---|---|
+| Rate | 2 | 0 = 2.5, 1 = 5.0, 2 = 8.0 GT/s; PIPE 4.x adds 3 = 16.0 GT/s |
+| TxStartBlock / RxStartBlock | 1 per lane | Only at 8.0 GT/s and above: set on the clock that carries the first byte of a 130-bit block. A block always starts on byte lane 0 of the data bus. |
+| TxSyncHeader / RxSyncHeader | 2 per lane | The block's sync header, valid with StartBlock. Bit 0 is transmitted first. |
+| TxDataValid / RxDataValid | 1 per lane | 0: ignore the data bus on this clock. The 2 sync header bits of each block are carried outside the data bus, so the parallel clock runs slightly faster than the data; the MAC (Tx) and PHY (Rx) skip one clock every 4 blocks at 8-bit width, every 8 at 16-bit, every 16 at 32-bit. |
+| TxDataK / RxDataK | 1 per byte | Not used at 8.0 GT/s (no K symbols in 128b/130b). |
+| RxValid | 1 per lane | At 8.0 GT/s: block alignment acquired. |
+
+The 8b/10b signals (Rate 0 and 1) are unchanged: a PHY may keep
+StartBlock, SyncHeader and DataValid static there. A MAC scrambles and
+descrambles at 8.0 GT/s, so TxData and RxData are scrambled.
+
+### 10.2 Blocks
+
+A block is a 2-bit sync header and 16 symbols (130 bits), on each lane at
+once. Sync header `10` (bit 0 = 0, bit 1 = 1; PIPE value 2) is a **data
+block**, `01` (PIPE value 1) an **ordered set block**; `00` and `11` are
+invalid **(hw: data 2'b10, ordered sets 2'b01)**. A SKP ordered set block
+is the only block of another length: 8 to 24 symbols as received (16 as
+sent), since an elastic buffer adds or removes 4 SKP symbols at a time.
+
+On a link of w lanes the data stream is striped symbol by symbol: stream
+symbol i goes to logical lane i mod w, as symbol i div w of that lane's
+current data block. A data block of the link carries 16·w stream symbols.
+
+### 10.3 Scrambler
+
+- G(x) = x^23 + x^21 + x^16 + x^8 + x^5 + x^2 + 1, Galois form: a 23-bit
+  register shifted left; when the bit shifted out of bit 22 is 1 the
+  register is XORed with 0x210125 (bits 21, 16, 8, 5, 2, 0). Key bit i of a
+  symbol is bit 22 before the i-th shift; byte bit 0 is transmitted first
+  **(hw)**.
+- One LFSR per lane, seeded by the lane's (logical) Lane number mod 8; lanes
+  8 to 15 repeat lanes 0 to 7 **(hw for lanes 0 to 3; all eight in the
+  pcie5_phy project on GitHub, `rtl/TX .v`)**:
+
+  | Lane | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+  |---|---|---|---|---|---|---|---|---|
+  | Seed | 1DBFBC | 0607BB | 1EC760 | 18C0DB | 010F12 | 19CFC9 | 0277CE | 1BB807 |
+
+- The LFSR advances for every symbol of every block except the symbols of a
+  SKP ordered set; sync header bits never advance it.
+- Data block symbols are all scrambled. TS1/TS2: symbol 0 is not scrambled,
+  symbols 1 to 13 are, symbols 14 and 15 are scrambled unless the
+  transmitter uses them for DC balance (then they are sent unscrambled as
+  0x20 or 0xDF, and 0x08 or 0xF7) **(hw)**. All other ordered sets are not
+  scrambled.
+- The LFSR is reset to the seed after the last symbol of an EIEOS **(hw)**.
+
+**Known answer**: the first scrambling byte of lane 0 from its seed is 0x6C,
+the first entry of the specification's appendix table of LFSR states and
+masks (state 1DBFBC, mask 6C; soft-pcie-root's `check_scrambler.py` tests
+its RTL against that table). The first 16 keys per seed, from the
+bit-serial reference above (reproduced by the generator's self-check and by
+`tests/unit_scrambler.c` with a second implementation):
+
+```
+lane 0  6C BD 94 98 53 C6 D8 CE 50 6A 75 C1 04 4F C3 07   then state 425060
+lane 1  F0 57 4C 91 4C A1 AC 56 02 4F 43 92 5D 3E 0C 81   then state 1B63A5
+lane 2  8C 71 BC 91 EF 2F B4 32 D5 0E FE 30 6D FC 15 26   then state 786174
+lane 3  7C 26 F0 00 A3 8E 18 64 D7 41 BD A2 30 C2 19 A7   then state 6302D1
+lane 4  40 6D 0F FC AC EC 65 24 CC B8 86 55 CD 62 9F E8   then state 0C28AB
+lane 5  3C 4B FF FC 0F 62 7D 40 1B F9 3B F7 FD A0 86 4F   then state 6F2A7A
+lane 6  A0 A1 27 F5 10 05 09 D8 49 DC 0D A4 A4 D1 49 C9   then state 3619BF
+lane 7  9C EA D8 09 1F 67 74 98 52 25 36 53 59 71 CF 86   then state 5933C5
+```
+
+### 10.4 Ordered set blocks (16 symbols unless noted)
+
+| OS | Symbol 0 | Rest |
+|---|---|---|
+| TS1 | 0x1E | 1 Link# (0xF7 = PAD), 2 Lane# (0xF7 = PAD), 3 N_FTS, 4 Data Rate Identifier, 5 Training Control, 6 to 9 equalization (below), 10 to 13 0x4A, 14 and 15 0x4A or DC balance **(hw)** |
+| TS2 | 0x2D | 1 to 5 as TS1, 6 a TS2 control byte **(reading: not decoded, shown raw)**, 7 to 13 0x45, 14 and 15 0x45 or DC balance **(hw: 7 to 15 are 0x45 as sent)** |
+| SKP | 0xAA | 0xAA repeated (12 as sent), then SKP_END 0xE1, then 3 symbols of LFSR state (§10.5) **(hw)** |
+| EIEOS | 0x00 | 0x00 and 0xFF alternating: even symbols 0x00, odd 0xFF **(hw)** |
+| EIOS | 0x66 | 0x66 ×15 **(hw)** |
+| SDS | 0xE1 | 0x55 ×15 **(hw)** |
+| FTS | 0x55 | 15 more fixed symbols **(reading: only symbol 0 is used to recognise it)** |
+
+TS1 symbols 6 to 9 **(hw for the layout and the parity)**:
+
+| Symbol | Bits |
+|---|---|
+| 6 | 1:0 EC (Equalization Control: the phase of Recovery.Equalization, 0 to 3); 2 Reset EIEOS Interval Count; 6:3 Transmitter Preset; 7 Use Preset |
+| 7 | 5:0 FS when EC = 1, otherwise the pre-cursor coefficient |
+| 8 | 5:0 LF when EC = 1, otherwise the cursor coefficient |
+| 9 | 5:0 post-cursor coefficient; 6 Reject Coefficient Values; 7 parity: even parity over symbols 6, 7, 8 and bits 6:0 of symbol 9 (the XOR of those 31 bits) |
+
+Data Rate Identifier at 8.0 GT/s: bit 1 = 2.5, bit 2 = 5.0, bit 3 = 8.0 GT/s
+supported; a Gen3-capable device sends 0x0E **(hw)**.
+
+### 10.5 SKP ordered set LFSR field
+
+After SKP_END (0xE1, symbol m): symbol m+1 bit 7 is the data parity of the
+data blocks since the last SDS or SKP when the block before was a data
+block, otherwise the inverse of LFSR[22]; bits 6:0 are LFSR[22:16]. Symbol
+m+2 is LFSR[15:8], symbol m+3 LFSR[7:0] **(hw)**. The value is the lane's
+LFSR state at the SKP, which a SKP does not advance, so it is the state
+that scrambles the lane's next symbol: a receiver that lost its scrambler
+can take it from there. The data parity bit is not used by the decoders.
+
+### 10.6 Framing tokens (data blocks, after descrambling)
+
+| Token | Symbols | Layout |
+|---|---|---|
+| IDL | 1 | 0x00 |
+| SDP | 2 | 0xF0 0xAC, then the 6-byte DLLP (4 bytes and CRC-16 as at 2.5 GT/s) **(hw)** |
+| STP | 4 | symbol 0: bits 3:0 = 1111b, bits 7:4 = Length[3:0]; symbol 1: bits 6:0 = Length[10:4], bit 7 = Frame Parity; symbol 2: bits 3:0 = seq[11:8], bits 7:4 = Frame CRC[3:0]; symbol 3: seq[7:0] **(hw)** |
+| EDB | 4 | 0xC0 0xC0 0xC0 0xC0, right after a nullified TLP **(hw)** |
+| EDS | 4 | 0x1F 0x80 0x90 0x00, the last four symbols of a data block **(hw)** |
+
+- **Length** counts DW of the whole packet: the STP token, the TLP and the
+  LCRC. A TLP with a 3-DW header and no data has Length 5.
+- **Frame CRC**: Length[10:0] as a polynomial with Length[0] the highest
+  term (x^10), times x^4, modulo x^4 + x + 1; the 4-bit remainder, bit 0
+  the x^0 term **(hw)**. As XOR sets: FCRC[0] = L10^L7^L6^L4^L2^L1^L0,
+  FCRC[1] = L10^L9^L7^L5^L4^L3^L2, FCRC[2] = L9^L8^L6^L4^L3^L2^L1,
+  FCRC[3] = L8^L7^L5^L3^L2^L1^L0.
+- **Frame Parity**: the XOR of Length[10:0] and FCRC[3:0] (even parity over
+  the 16 bits with the parity bit).
+- The EDS token is exactly an STP token with Length 1 and sequence number 0,
+  which gives a known answer for the bit placement: Length 1 has FCRC 1001b
+  and parity 1, so the bytes are 1F 80 90 00.
+- **LCRC** is computed as at 2.5 GT/s over `{0000b, seq[11:8]}`, `seq[7:0]`
+  and the TLP: the Data Link Layer does not change with the rate; the 4 bits
+  the STP token puts the Frame CRC in count as zero **(hw)**.
+- STP tokens, known answers (Length, seq → bytes): (5, 0) → 5F 00 60 00;
+  (6, 5) → 6F 80 20 05; (7, 0x123) → 7F 00 B1 23; (8, 4095) → 8F 00 EF FF;
+  (1031, 7) → 7F C0 80 07; (2047, 0xABC) → FF FF FA BC.
+
+### 10.7 Data stream rules (receiver)
+
+- A data stream starts with the first data block after an SDS ordered set
+  block. It is interrupted by SKP ordered sets, each preceded by an EDS
+  token in the last DW of the data block before it, and resumes with the
+  next data block, which starts with a token. It ends with an EDS followed by
+  an EIOS or EIEOS block, or at a framing error.
+- **Framing errors** (the receiver discards the stream and goes to
+  Recovery): an invalid sync header; an ordered set block in a stream not
+  preceded by EDS; a data block right after EDS; a symbol where a token must
+  start that is not one; an STP whose Frame CRC or parity fails; an SDP whose
+  second symbol is not 0xAC; EDB not right after a TLP or not four 0xC0;
+  EDS not in the last DW of a data block **(hw for the token checks)**.
+- TLPs and DLLPs may continue from one data block into the next.
+
+### 10.8 Rate changes and equalization
+
+A link always trains at 2.5 GT/s and changes rate through Recovery: both
+sides go to electrical idle (EIOS), the PIPE Rate changes, and at 8.0 GT/s
+Recovery.RcvrLock starts with EIEOS then TS1. The EC field of TS1 tells the
+equalization phase (Recovery.Equalization Phase 0 to 3); TS1s with EC = 1
+carry FS and LF; later phases request presets or coefficients, which the
+other side accepts or rejects (Reject Coefficient Values). The link then
+goes through Recovery.RcvrCfg (TS2), sends SDS, and the data stream starts
+(Recovery.Idle sends IDL).
