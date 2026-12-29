@@ -1,0 +1,11 @@
+[
+{"startTime":800,"endTime":800,"label":"Packet data before lane alignment","isError":false,"fields":{"type":"unaligned","symbols":"2"}},
+{"startTime":1600,"endTime":3200,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3,3,3,3"}},
+{"startTime":1600,"endTime":4800,"label":"Lanes aligned x4 (offsets 0,2,4,1)","isError":false,"fields":{"type":"lanes_aligned","width":"4","offsets":"0,2,4,1"}},
+{"startTime":1600,"endTime":4800,"label":"Link width x4 (4 bound, from SKP)","isError":false,"fields":{"type":"link_width","width":"4","bound":"4","lanes":"0,1,2,3","from":"skp"}},
+{"startTime":4800,"endTime":7200,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":5600,"endTime":9600,"label":"TLP frame seq=0 (22 symbols)","isError":false,"fields":{"type":"tlp_frame","short_label":"TLP","seq":"0","symbols":"22","end":"END"}},
+{"startTime":8000,"endTime":11600,"label":"TLP frame seq=1 (18 symbols)","isError":false,"fields":{"type":"tlp_frame","short_label":"TLP","seq":"1","symbols":"18","end":"END"}},
+{"startTime":561600,"endTime":563200,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3,3,3,3"}},
+{"startTime":564800,"endTime":567200,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}}
+]

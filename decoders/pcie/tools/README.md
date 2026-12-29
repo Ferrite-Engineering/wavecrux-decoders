@@ -130,6 +130,80 @@ fixture. The comments in the builder give each packet's symbol offsets, so
 the time from a TLP on one line to an Ack on the other can be read off in
 symbol times.
 
+### Link-rule scenarios
+
+The `serial_link_x1_gen1_*` and `serial_link_x1_gen2_rcvrlock_*` fixtures
+are two-line links built for a link-rule analysis: the rules of the PCI
+Express Base Specification 2.1 that sit above the decoders (TS counts at
+each LTSSM exit, the SKP interval, EIEOS at 5.0 GT/s, the FTS count at an
+L0s exit, polarity). The decoders do not check these rules; the fixtures
+carry the facts such an analysis reads, through the ordinary expectations
+of the symbol decoder (`ferrite.pcie_serial`, the only one bound: the DLL
+decoder shows no ordered sets). Each fixture is one VCD per side
+(`_dsp_`/`_usp_`), the same trace.
+
+Each side is a `Side` in the generator: a `SerialStream`, the state each
+unit was sent in, and a SKP scheduler (§4.2.7: the next SKP OS goes
+between units, as close to 1400 symbol times after the last one as the
+units allow; idle is split for it). Before anything is
+written, `link_rule_violations()` applies the rules to what both sides sent,
+in one time base (symbol slots; the Upstream Port's symbol k at slot k +
+its offset), and the fixture asserts the exact list it expects: empty for
+a conformant scenario, the deliberate violations for a negative one. The
+rules, with their sections:
+
+| Rule | Section | Fixtures |
+|---|---|---|
+| At least 1024 TS1 sent, and 8 TS1/TS2 received, before leaving Polling.Active | §4.2.6.2.1 | `training` (1024), `early_exit` (64, both sides) |
+| Leave Polling.Configuration, Configuration.Complete and Recovery.RcvrCfg after 8 consecutive TS2 received and 16 TS2 sent after receiving one | §4.2.6.2.2, §4.2.6.3.5, §4.2.6.4.3 | `training` (18 TS2 each, together), `early_exit` (Downstream Port: 9 sent after one received in Configuration.Complete; 5 received and 4 sent in Recovery.RcvrCfg) |
+| Leave Configuration.Idle and Recovery.Idle after 8 idle symbols received and 16 sent after receiving one | §4.2.6.3.6, §4.2.6.4.4 | every scenario with those states |
+| Leave Recovery.RcvrLock after 8 TS1/TS2 received; at 5.0 GT/s an EIEOS before the first TS1 and after every 32 TS1 | §4.2.6.4.1 | `rcvrlock_eieos` (the Upstream Port 576 symbol times late), `rcvrlock_no_eieos` |
+| A SKP OS every 1180 to 1538 symbol times; one that falls due inside a TLP follows its END | §4.2.7 | `skp_interval` (1184, 1300, 1538; 1100 and 1600 broken; one held behind a TLP), every other scenario conformant |
+| An L0s exit sends at least the N_FTS the other side advertised, then one SKP OS | §4.2.6.6.1 | `l0s_nfts` (40 and 24), `l0s_short` (20 where 40 was advertised) |
+| A swapped pair inverts the TS identifiers (D10.2 to D21.5, D5.2 to D26.5) | §4.2.4.4 | `polarity` |
+
+Readings the scenarios take, chosen so that every common way of counting
+gives the same verdict:
+
+1. **Times are symbol slots.** "Received" means the last symbol of the set
+   has arrived (no propagation delay on a line); "sent after receiving one"
+   counts the TS2s that start after the first received TS2's last symbol.
+   With both sides starting their TS2s together, 17 is the least that gives
+   16; conformant states send 18.
+2. **SKP OSs are transparent** to the counts (a TS run split by a SKP OS is
+   still consecutive) and are measured from COM to COM. A conformant
+   interval is never within 4 of 1180, so it holds when measured from the
+   end of the earlier SKP OS too; the broken ones are 80 below and 62
+   above the limits.
+3. **EIEOS at 5.0 GT/s.** No SKP OS comes between the 32nd TS1 and its
+   EIEOS, or between an EIEOS and the TS1 after it. Recovery.RcvrCfg never
+   reaches 32 TS1/TS2 since the last EIEOS, so the fixtures hold whether
+   TS2s continue that count or not.
+4. **L0s at 2.5 GT/s only**, where the exit is the FTSs and one SKP OS (no
+   EIE symbols); N_FTS is the value in the other side's last TS1/TS2.
+5. **Polarity.** The Upstream Port's line in `polarity` is the complement
+   of what it sends; the decoder runs without `invert`. `inverted_view()`
+   gives what that receiver decodes (each 8b/10b sub-block with a single,
+   balanced form becomes the value whose form is its complement; every K
+   symbol and D0.0 are unchanged), the generator asserts that this view,
+   encoded from the opposite running disparity, is the complement of the
+   line bit for bit, and the expectations come from the view: each TS is an
+   unknown ordered set with `symbol` 0xBA (TS2) or 0xB5 (TS1).
+
+### Both directions of an x4 link (PIPE)
+
+`pipe_x4_link_skew_gen{1,2}_{down,up}_w16_10ps` are both directions of an
+x4 link in one VCD, each where lane-to-lane skew exists: at the receiving
+port's PIPE interface. `down` is what the Downstream Port sends, as the
+Upstream Port's `RxData*`/`RxDataK*` (`tb.usp.*`); `up` is the reverse
+(`tb.dsp.*`). Each port has its own `pclk`; 16-bit PIPE at 125 MHz for
+2.5 GT/s and 250 MHz for 5.0 GT/s, so a symbol time is 4 ns or 2 ns. The
+trace starts in L0 (the link comes from SKP, SPEC §12.5 rule 2) and the
+`lanes_aligned` offsets carry the skew: 4 symbols down and 6 up at 2.5 GT/s
+(16 ns within, 24 ns beyond the 20 ns a receiver must tolerate, §4.2.4.7),
+3 down and 5 up at 5.0 GT/s (6 ns within, 10 ns beyond 8 ns). The decoder's
+`max_skew` (8) covers all four, so each direction aligns and decodes.
+
 Readings the serial expectations take where §11 is silent:
 
 1. **`disparity_error`**: the name (`D12.3`) and `symbol` are the 8b/10b

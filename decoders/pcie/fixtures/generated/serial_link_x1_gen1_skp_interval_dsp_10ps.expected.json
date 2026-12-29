@@ -1,0 +1,18 @@
+[
+{"startTime":1280,"endTime":1680,"label":"Symbol lock (Gen1, 2.5 GT/s)","isError":false,"fields":{"type":"symbol_lock","rate":"gen1"}},
+{"startTime":1280,"endTime":2880,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}},
+{"startTime":238080,"endTime":241280,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":474880,"endTime":476480,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}},
+{"startTime":734880,"endTime":738080,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":994880,"endTime":996480,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}},
+{"startTime":1302480,"endTime":1305680,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":1610080,"endTime":1611680,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}},
+{"startTime":1830080,"endTime":1833280,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":2050080,"endTime":2051680,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}},
+{"startTime":2370080,"endTime":2373280,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":2690080,"endTime":2691680,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}},
+{"startTime":2950080,"endTime":2953280,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":3210080,"endTime":3211680,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}},
+{"startTime":3810080,"endTime":3843680,"label":"TLP frame seq=1 (82 symbols)","isError":false,"fields":{"type":"tlp_frame","short_label":"TLP","seq":"1","symbols":"82","end":"END"}},
+{"startTime":3843680,"endTime":3845280,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}}
+]

@@ -1,0 +1,10 @@
+{
+  "decoder": "ferrite.pcie_serial",
+  "signal_bindings": {
+    "line": "tb.usp.txp"
+  },
+  "parameters": {
+    "rate": "gen1",
+    "scrambling": "off"
+  }
+}

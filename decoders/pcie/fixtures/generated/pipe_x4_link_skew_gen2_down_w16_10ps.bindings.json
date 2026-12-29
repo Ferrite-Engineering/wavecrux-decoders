@@ -1,0 +1,17 @@
+{
+  "decoder": "ferrite.pcie_pipe_w16",
+  "signal_bindings": {
+    "pclk": "tb.usp.pclk",
+    "data": "tb.usp.RxData",
+    "datak": "tb.usp.RxDataK",
+    "data1": "tb.usp.RxData1",
+    "datak1": "tb.usp.RxDataK1",
+    "data2": "tb.usp.RxData2",
+    "datak2": "tb.usp.RxDataK2",
+    "data3": "tb.usp.RxData3",
+    "datak3": "tb.usp.RxDataK3"
+  },
+  "parameters": {
+    "scrambling": "off"
+  }
+}

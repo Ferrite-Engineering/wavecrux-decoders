@@ -1,0 +1,7 @@
+[
+{"startTime":115940,"endTime":116140,"label":"Symbol lock (Gen2, 5.0 GT/s)","isError":false,"fields":{"type":"symbol_lock","rate":"gen2"}},
+{"startTime":115940,"endTime":144740,"label":"TS1 ×9 link=0 lane=0 n_fts=40 gen2","isError":false,"fields":{"type":"ts1","count":"9","link":"0","lane":"0","n_fts":"40","rate_id":"0x06","training_control":"0x00","hot_reset":"false","disable_link":"false","loopback":"false","disable_scrambling":"false","compliance_receive":"false"}},
+{"startTime":144740,"endTime":202340,"label":"TS2 ×18 link=0 lane=0 n_fts=40 gen2","isError":false,"fields":{"type":"ts2","count":"18","link":"0","lane":"0","n_fts":"40","rate_id":"0x06","training_control":"0x00","hot_reset":"false","disable_link":"false","loopback":"false","disable_scrambling":"false","compliance_receive":"false"}},
+{"startTime":208740,"endTime":210340,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":216340,"endTime":217940,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}}
+]

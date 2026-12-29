@@ -1,0 +1,10 @@
+[
+{"startTime":800,"endTime":800,"label":"Packet data before lane alignment","isError":false,"fields":{"type":"unaligned","symbols":"2"}},
+{"startTime":1600,"endTime":3200,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3,3,3,3"}},
+{"startTime":1600,"endTime":5600,"label":"Lanes aligned x4 (offsets 0,6,3,1)","isError":false,"fields":{"type":"lanes_aligned","width":"4","offsets":"0,6,3,1"}},
+{"startTime":1600,"endTime":5600,"label":"Link width x4 (4 bound, from SKP)","isError":false,"fields":{"type":"link_width","width":"4","bound":"4","lanes":"0,1,2,3","from":"skp"}},
+{"startTime":7200,"endTime":10400,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":8000,"endTime":11200,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":561600,"endTime":563200,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3,3,3,3"}},
+{"startTime":564800,"endTime":568000,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}}
+]

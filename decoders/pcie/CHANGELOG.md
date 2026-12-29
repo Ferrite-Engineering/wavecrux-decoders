@@ -30,6 +30,14 @@ All notable changes to the PCIe decoders (`wcx_pcie`). The format is
   short label `IFC1 ×4`). SKP ordered sets and idle do not split a run;
   any other transaction of the decoder, a training ordered set or a break
   does. With `coalesce` off the output is as before. Requested in #5.
+- Link-rule fixtures (`tools/README.md`, "Link-rule scenarios"): two-line
+  x1 links whose training, SKP schedule, Recovery at 5.0 GT/s and L0s exits
+  follow the PCI Express Base Specification 2.1 rules, checked by the
+  generator, and negatives that each break one (a state left early, SKP OSs
+  too early and too late, no EIEOS, too few FTS), plus an inverted line
+  decoded without `invert`; and both directions of an x4 PIPE link with
+  lane skew within and beyond the receiver tolerance at 2.5 and 5.0 GT/s.
+  Test data only; the decoders are unchanged.
 
 ### Changed
 

@@ -1380,7 +1380,8 @@ def lane_values(lay: Layout, p: int, k: int) -> dict[str, object]:
             "rxstatus": e.rxstatus}
 
 
-def write_vcd(lay: Layout, clk: L.Clocking, names: list[tuple[str, str]], scope: tuple = ("tb", "dut")) -> L.VcdTrace:
+def write_vcd(lay: Layout, clk: L.Clocking, names: list[tuple[str, str]], scope: tuple = ("tb", "dut"),
+              id_base: int = 0) -> L.VcdTrace:
     n = lay.n
     count = lay.count
     periods = clk.periods(count)
@@ -1397,7 +1398,7 @@ def write_vcd(lay: Layout, clk: L.Clocking, names: list[tuple[str, str]], scope:
         return base, int(num) if num else 0
 
     sigs = [(sig, nm, width(sig)) for sig, nm in names]
-    ids = {sig: _ident(i) for i, (sig, _, _) in enumerate(sigs)}
+    ids = {sig: _ident(id_base + i) for i, (sig, _, _) in enumerate(sigs)}
     events: dict[int, dict[str, str]] = {}
 
     def put(t: int, sig: str, w: int, v: object) -> None:
@@ -1462,6 +1463,43 @@ def write_vcd(lay: Layout, clk: L.Clocking, names: list[tuple[str, str]], scope:
     out.append(f"#{end_time}\n")
     tr.text = "".join(out)
     return tr
+
+
+def merge_vcds(texts: list[str]) -> str:
+    """Several VCDs written by write_vcd (distinct `id_base`, own scopes, one
+    timescale and end time) as one file: the scopes in order, then every
+    time's value changes, each file's in its own order."""
+    heads: list[list[str]] = []
+    bodies: list[dict[int, list[str]]] = []
+    ends = set()
+    for text in texts:
+        head, body = text.split("$enddefinitions $end\n", 1)
+        lines = head.splitlines(keepends=True)
+        assert lines[0].startswith("$version") and lines[1].startswith("$timescale")
+        heads.append(lines)
+        ev: dict[int, list[str]] = {}
+        t = None
+        for ln in body.splitlines(keepends=True):
+            if ln.startswith("#"):
+                t = int(ln[1:])
+                ev.setdefault(t, [])
+            elif ln not in ("$dumpvars\n", "$end\n"):
+                ev[t].append(ln)
+        ends.add(max(ev))
+        assert not ev[max(ev)], "the last time carries no change"
+        bodies.append(ev)
+    assert len({h[1] for h in heads}) == 1 and len(ends) == 1
+    out = heads[0][:2]
+    for h in heads:
+        out += h[2:]
+    out.append("$enddefinitions $end\n")
+    for t in sorted(set().union(*bodies)):
+        lines = [ln for ev in bodies for ln in ev.get(t, [])]
+        if t == 0:
+            out += [f"#{t}\n", "$dumpvars\n"] + lines + ["$end\n"]
+        elif lines or t == max(ends):
+            out += [f"#{t}\n"] + lines
+    return "".join(out)
 
 
 def check_host(lay: Layout, tr: L.VcdTrace, clk: L.Clocking, names: list[tuple[str, str]], name: str) -> None:

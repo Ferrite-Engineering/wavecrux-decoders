@@ -1,0 +1,14 @@
+[
+{"startTime":1280,"endTime":1680,"label":"Symbol lock (Gen1, 2.5 GT/s)","isError":false,"fields":{"type":"symbol_lock","rate":"gen1"}},
+{"startTime":1280,"endTime":2880,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}},
+{"startTime":6080,"endTime":9280,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":25280,"endTime":89280,"label":"TS1 ×10 link=0 lane=0 n_fts=24 gen1","isError":false,"fields":{"type":"ts1","count":"10","link":"0","lane":"0","n_fts":"24","rate_id":"0x02","training_control":"0x00","hot_reset":"false","disable_link":"false","loopback":"false","disable_scrambling":"false","compliance_receive":"false"}},
+{"startTime":89280,"endTime":204480,"label":"TS2 ×18 link=0 lane=0 n_fts=24 gen1","isError":false,"fields":{"type":"ts2","count":"18","link":"0","lane":"0","n_fts":"24","rate_id":"0x02","training_control":"0x00","hot_reset":"false","disable_link":"false","loopback":"false","disable_scrambling":"false","compliance_receive":"false"}},
+{"startTime":217280,"endTime":220480,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}},
+{"startTime":230080,"endTime":231680,"label":"EIOS","isError":false,"fields":{"type":"eios"}},
+{"startTime":231680,"endTime":235680,"label":"Electrical idle","isError":false,"fields":{"type":"electrical_idle"}},
+{"startTime":236040,"endTime":236440,"label":"Symbol lock (Gen1, 2.5 GT/s)","isError":false,"fields":{"type":"symbol_lock","rate":"gen1"}},
+{"startTime":236040,"endTime":300040,"label":"FTS ×40","isError":false,"fields":{"type":"fts","count":"40"}},
+{"startTime":300040,"endTime":301640,"label":"SKP","isError":false,"fields":{"type":"skp","skp_symbols":"3"}},
+{"startTime":304840,"endTime":308040,"label":"DLLP frame (6 symbols)","isError":false,"fields":{"type":"dllp_frame","short_label":"DLLP","symbols":"6","end":"END"}}
+]

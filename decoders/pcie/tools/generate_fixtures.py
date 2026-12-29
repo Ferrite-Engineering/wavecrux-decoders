@@ -1669,6 +1669,700 @@ def make_link(fx: LinkFixture) -> dict[str, str]:
     return files
 
 
+# ── link-rule scenarios (PCIe Base 2.1 §4.2.4, §4.2.6, §4.2.7) ──────────────
+#
+# Two-line x1 links like serial_link_x1_gen2, built so that the link-layer
+# rules of the PCI Express Base Specification 2.1 hold (or are broken on
+# purpose) and checked here, by those rules, before anything is written:
+#
+#   §4.2.6.2.1  Polling.Active: at least 1024 TS1 sent, and 8 consecutive TS1
+#               or TS2 received, before Polling.Configuration.
+#   §4.2.6.2.2, §4.2.6.3.5, §4.2.6.4.3  Polling.Configuration,
+#               Configuration.Complete and Recovery.RcvrCfg: leave after 8
+#               consecutive TS2 received and 16 TS2 sent after receiving one.
+#   §4.2.6.3.6, §4.2.6.4.4  Configuration.Idle and Recovery.Idle: 8 idle
+#               symbols received and 16 sent after receiving one.
+#   §4.2.6.4.1  Recovery.RcvrLock: 8 consecutive TS1 or TS2 received; at
+#               5.0 GT/s an EIEOS before the first TS1 and after every 32 TS1.
+#   §4.2.7      Clock tolerance compensation: a SKP OS every 1180 to 1538
+#               Symbol Times, never inside a packet (a SKP OS that falls due
+#               while a TLP is in progress follows its END).
+#   §4.2.6.6.1  L0s exit (Tx_L0s.FTS): at least N_FTS FTS (the N_FTS the
+#               other side advertised in its TS1/TS2), then one SKP OS.
+#   §4.2.4.4    Polarity inversion: a line whose pair is swapped carries the
+#               TS identifiers inverted (D10.2 -> D21.5, D5.2 -> D26.5).
+#   §4.2.4.7    Lane-to-lane de-skew: the receiver tolerates 20 ns of skew at
+#               2.5 GT/s and 8 ns at 5.0 GT/s (the x4 PIPE scenarios below).
+#
+# The decoders do not check any of these rules; the fixtures carry, through
+# the ordinary SPEC expectations, the facts a link-rule analysis needs
+# (TS runs with their fields, SKP and FTS positions, EIEOS, lock and idle
+# times, lane offsets). Only the symbol decoder (ferrite.pcie_serial) is
+# bound: the DLL decoder shows none of the ordered sets these rules are about.
+
+SKP_MIN, SKP_MAX = 1180, 1538     # §4.2.7, Symbol Times between SKP OSs
+SKP_TARGET = 1400                 # where the scheduler below puts the next one
+TS_PHASES = ("polling.configuration", "configuration.complete", "recovery.rcvrcfg")
+IDLE_PHASES = ("configuration.idle", "recovery.idle")
+
+
+class Side:
+    """One transmitter of a scenario: a SerialStream, the phase (LTSSM state)
+    each unit was sent in, and the §4.2.7 SKP scheduler: the next SKP OS is
+    due SKP_TARGET symbols after the last one and goes between units (idle
+    is split for it); a unit that would carry the interval past the target
+    is preceded by the SKP if the interval is already at least SKP_MIN + 4,
+    else followed by it. `auto=False` leaves every SKP to the scenario."""
+
+    def __init__(self, name: str, scrambled: bool, n_fts: int, offset: int = 0) -> None:
+        self.name = name
+        self.st = L.SerialStream(scrambled=scrambled)
+        self.n_fts = n_fts
+        self.offset = offset          # symbol k here is sent at symbol k + offset of the other side's time
+        self.phase = "l0"
+        self.auto = True
+        self.ref = 0
+        self.rate = "gen1"
+        self.lead_fs = 0
+        self.prelock_bits = 0
+
+    def begin(self, rate: str, lead_fs: int, rd: int = -1, skp_first: bool = False) -> None:
+        """The first burst, after `lead_fs` of X (electrical idle)."""
+        self.rate = rate
+        self.lead_fs = lead_fs
+        self.st.lead(("x", lead_fs))
+        self.st.burst(rate, rd=rd, prelock=[PRE])
+        self.prelock_bits = 30 - PRE[2]
+        self.ref = 0
+        if skp_first:
+            self.skp()
+
+    def set(self, phase: str) -> None:
+        self.phase = phase
+
+    def _tag(self, n0: int) -> None:
+        for u in self.st.units[n0:]:
+            u.info.setdefault("phase", self.phase)
+
+    def _run(self, fn) -> None:
+        n0 = len(self.st.units)
+        fn()
+        self._tag(n0)
+
+    def skp(self) -> None:
+        self.ref = self.st.pos()
+        self._run(lambda: self.st.skp())
+
+    def emit(self, length: int, fn) -> None:
+        """A unit (or units that must stay together) of `length` symbols."""
+        p = self.st.pos()
+        due = self.ref + SKP_TARGET
+        if self.auto and p >= due:
+            self.skp()
+        elif self.auto and p + length > due:
+            if p - self.ref >= SKP_MIN + 4:
+                self.skp()
+            else:
+                self._run(fn)
+                assert self.st.pos() - self.ref <= SKP_MAX, (self.name, "unit too long for the SKP schedule")
+                self.skp()
+                return
+        p = self.st.pos()
+        self._run(fn)
+        assert self.st.pos() - p == length, (self.name, length, self.st.pos() - p)
+
+    def ts(self, kind: str, link: int | None, lane: int | None, count: int, rate: int = 0x02,
+           ctrl: int = 0x00) -> None:
+        for _ in range(count):
+            self.emit(16, lambda: self.st.ts(kind, link, lane, n_fts=self.n_fts, rate=rate, ctrl=ctrl))
+
+    def eieos_ts1(self, link: int | None, lane: int | None, rate: int, before: int = 0) -> None:
+        """`before` TS1, an EIEOS and one more TS1, kept together so that no
+        SKP OS comes between the 32nd TS1 and its EIEOS, or between the EIEOS
+        and the TS1 after it (§4.2.6.4.1 counts TS1s, never SKPs)."""
+        def fn() -> None:
+            for _ in range(before):
+                self.st.ts("ts1", link, lane, n_fts=self.n_fts, rate=rate)
+            self.st.eieos(1)
+            self.st.ts("ts1", link, lane, n_fts=self.n_fts, rate=rate)
+        self.emit(16 * (before + 2), fn)
+
+    def idle(self, n: int) -> None:
+        while n > 0:
+            p = self.st.pos()
+            due = self.ref + SKP_TARGET
+            if self.auto and p >= due:
+                self.skp()
+                continue
+            take = min(n, due - p) if self.auto else n
+            self._run(lambda: self.st.idle(take))
+            n -= take
+
+    def dllp(self, d: Dllp) -> None:
+        self.emit(8, lambda: self.st.dllp(d))
+
+    def tlp(self, t: Tlp) -> None:
+        self.emit(len(t.bytes()) + 8, lambda: self.st.tlp(t))
+
+    def l0s(self, idle_fs: int, fts: int) -> None:
+        """EIOS, electrical idle (X) for `idle_fs`, then the L0s exit: a burst
+        at the same rate, `fts` FTS and one SKP OS (§4.2.6.6.1)."""
+        self._run(lambda: self.st.eios())
+        self.st.elec_idle(("x", idle_fs))
+        self.st.burst(self.rate, rd=1, prelock=[("data", bytes([0x00]), 1)])
+        self.ref = self.st.pos()
+        self._run(lambda: self.st.fts(fts))
+        self.skp()
+
+    def end(self, total: int) -> None:
+        """Idle up to `total` symbols."""
+        assert self.st.pos() <= total, (self.name, self.st.pos(), total)
+        self.idle(total - self.st.pos())
+
+
+def _bursts(st: L.SerialStream) -> list[int]:
+    """Symbol index of each burst's first symbol, and the stream's end."""
+    return sorted(i for i, evs in st.line_ev.items() if any(e[0] == "burst" for e in evs)) + [len(st.syms)]
+
+
+def link_rule_violations(down: Side, up: Side) -> list[str]:
+    """The rules listed above, applied to what each side sent (its units) in
+    a common time base: symbol slots of the first burst, both sides at one
+    rate, side B's symbol k at slot k + B.offset. Returns one sentence per
+    broken rule; a rule the scenarios must not leave open (a reading the
+    specification does not settle) is asserted instead."""
+    out: list[str] = []
+    assert down.rate == up.rate and down.prelock_bits == up.prelock_bits
+    ui = L.UI_FS[down.rate]
+    assert up.lead_fs - down.lead_fs == 10 * ui * (up.offset - down.offset), "offsets must match the leads"
+
+    def first_burst(sd: Side) -> list:
+        end = _bursts(sd.st)[1]
+        return [u for u in sd.st.units if u.b < end]
+
+    def ts(sd: Side, phases: tuple, kinds: tuple) -> list:
+        return [u for u in first_burst(sd) if u.kind == "ts" and u.info["kind"] in kinds
+                and u.info["phase"] in phases]
+
+    def slot(sd: Side, i: int) -> int:
+        return sd.offset + i
+
+    for me, other in ((down, up), (up, down)):
+        nm = me.name
+        # §4.2.6.2.1 Polling.Active
+        mine = ts(me, ("polling.active",), ("ts1",))
+        if mine:
+            if len(mine) < 1024:
+                out.append(f"{nm}: left Polling.Active after {len(mine)} TS1 sent (< 1024)")
+            leave = slot(me, mine[-1].b)
+            got = [v for v in ts(other, ("polling.active", "polling.configuration"), ("ts1", "ts2"))
+                   if slot(other, v.b) <= leave]
+            if len(got) < 8:
+                out.append(f"{nm}: left Polling.Active after {len(got)} TS received (< 8)")
+        # §4.2.6.2.2, §4.2.6.3.5, §4.2.6.4.3
+        for ph in TS_PHASES:
+            mine = ts(me, (ph,), ("ts2",))
+            theirs = ts(other, (ph,), ("ts2",))
+            if not mine:
+                continue
+            assert theirs, (nm, ph)
+            leave = slot(me, mine[-1].b)
+            got = sum(1 for v in theirs if slot(other, v.b) <= leave)
+            if got < 8:
+                out.append(f"{nm}: left {ph} after {got} TS2 received (< 8)")
+            first = slot(other, theirs[0].b)
+            sent = sum(1 for u in mine if slot(me, u.a) > first)
+            if sent < 16:
+                out.append(f"{nm}: left {ph} after {sent} TS2 sent after receiving one (< 16)")
+        # §4.2.6.3.6, §4.2.6.4.4
+        for ph in IDLE_PHASES:
+            mine = [u for u in first_burst(me) if u.kind == "idle" and u.info["phase"] == ph]
+            theirs = [u for u in first_burst(other) if u.kind == "idle" and u.info["phase"] == ph]
+            if not mine:
+                continue
+            leave = slot(me, mine[-1].b)
+            got = sum(max(0, min(slot(other, v.b), leave) - slot(other, v.a) + 1) for v in theirs)
+            first = slot(other, theirs[0].a)
+            sent = sum(max(0, slot(me, u.b) - max(slot(me, u.a), first + 1) + 1) for u in mine)
+            if got < 8:
+                out.append(f"{nm}: left {ph} after {got} idle symbols received (< 8)")
+            if sent < 16:
+                out.append(f"{nm}: left {ph} after {sent} idle symbols sent after receiving one (< 16)")
+        # §4.2.6.4.1 Recovery.RcvrLock
+        mine = ts(me, ("recovery.rcvrlock",), ("ts1",))
+        if mine:
+            leave = slot(me, mine[-1].b)
+            got = [v for v in ts(other, ("recovery.rcvrlock", "recovery.rcvrcfg"), ("ts1", "ts2"))
+                   if slot(other, v.b) <= leave]
+            if len(got) < 8:
+                out.append(f"{nm}: left recovery.rcvrlock after {len(got)} TS received (< 8)")
+            if me.rate == "gen2":
+                seq = [u for u in first_burst(me) if u.info.get("phase") in ("recovery.rcvrlock", "recovery.rcvrcfg")
+                       and u.kind in ("ts", "eieos")]
+                if seq[0].kind != "eieos":
+                    out.append(f"{nm}: no EIEOS before the first TS1 of recovery.rcvrlock")
+                run = 0
+                sent = 0
+                for k, u in enumerate(seq):
+                    if u.kind == "eieos":
+                        run = 0
+                        continue
+                    run += 1
+                    sent += 1
+                    nxt = seq[k + 1] if k + 1 < len(seq) else None
+                    if u.info["phase"] == "recovery.rcvrcfg":
+                        # Whether TS2s continue the count of 32 is not settled; never reach it.
+                        assert run < 32, (nm, "32 TS1/TS2 since the last EIEOS in RcvrCfg (avoided)")
+                    elif run == 32 and (nxt is None or nxt.kind != "eieos"):
+                        out.append(f"{nm}: no EIEOS after TS1 {sent} of recovery.rcvrlock (32 since the last)")
+                        run = 0
+        # §4.2.7 SKP intervals, per burst
+        starts = _bursts(me.st)
+        for b0, b1 in zip(starts, starts[1:]):
+            us = [u for u in me.st.units if b0 <= u.a < b1]
+            skps = [u.a for u in us if u.kind == "skp"]
+            for a0, a1 in zip(skps, skps[1:]):
+                d = a1 - a0
+                if SKP_MIN <= d <= SKP_MAX:
+                    # Counted from the end of the earlier SKP OS it must still hold.
+                    assert d >= SKP_MIN + 4, (nm, d, "SKP interval within 4 of the minimum (avoided)")
+                    continue
+                held = [u for u in us if u.kind == "tlp" and u.a <= a0 + SKP_MAX <= u.b and a1 == u.b + 1]
+                if d > SKP_MAX and held:
+                    continue
+                out.append(f"{nm}: SKP interval {d} symbol times ({'< 1180' if d < SKP_MIN else '> 1538'})")
+        # §4.2.6.6.1 L0s exit
+        adv = [u.info["n_fts"] for u in first_burst(other) if u.kind == "ts"]
+        for b0 in starts[1:-1]:
+            us = [u for u in me.st.units if u.a >= b0]
+            k = 0
+            while us[k].kind == "fts":
+                k += 1
+            assert adv, (nm, "an L0s exit needs the other side's N_FTS")
+            if k < adv[-1]:
+                out.append(f"{nm}: L0s exit with {k} FTS (< N_FTS {adv[-1]})")
+            if us[k].kind != "skp" or us[k + 1].kind == "skp":
+                out.append(f"{nm}: L0s exit FTS not followed by one SKP OS")
+    return out
+
+
+def _inv_sub(table: dict, v: int) -> int:
+    """§4.2.4.4: the sub-block a receiver decodes from the complement of
+    sub-block v. Where v has two forms they are complements (same value);
+    a single (balanced) form complements to another value's form."""
+    forms = table[v]
+    if len(forms) == 2:
+        return v
+    comp = "".join("1" if c == "0" else "0" for c in forms[0])
+    (w,) = [x for x, fs in table.items() if comp in fs]
+    return w
+
+
+def inverted_byte(byte: int, k: bool) -> int:
+    if k:
+        x = byte & 0x1F
+        assert (x == 28 or len(L.D6[x]) == 2) and all(len(f) == 2 for f in L.K4.values())
+        return byte
+    return (_inv_sub(L.D4, byte >> 5) << 5) | _inv_sub(L.D6, byte & 0x1F)
+
+
+def inverted_view(st: L.SerialStream) -> L.SerialStream:
+    """What a receiver without polarity inversion decodes from this line with
+    its pair swapped: every symbol through inverted_byte (K symbols map to
+    themselves). A TS becomes an unknown ordered set whose symbol 6 is the
+    inverted identifier; other units keep their kind. The bursts start from
+    the opposite RD, so the view, encoded, is the complement of the line;
+    make_rule_link asserts that bit for bit. Unscrambled streams only."""
+    assert not st.scrambled
+    v = L.SerialStream(scrambled=False)
+    v.lead_pieces = list(st.lead_pieces)
+    for i, evs in st.line_ev.items():
+        for ev in evs:
+            if ev[0] == "burst":
+                p: L.BurstPlan = ev[1]
+                assert all(pc[0] == "data" and not any(pc[1]) for pc in p.prelock)
+                v.line_ev.setdefault(i, []).append(("burst", L.BurstPlan(p.rate, -p.rd, p.prelock, p.jitter, p.decide)))
+            else:
+                v.line_ev.setdefault(i, []).append(ev)
+    for u in st.units:
+        syms = st.syms[u.a:u.b + 1]
+        mapped = [(inverted_byte(s.byte, s.k), s.k) for s in syms]
+        if u.kind == "ts":
+            a = v._put(COM, True)
+            for b, k in mapped[1:]:
+                v._put(b, k, ts=True)
+            ident = mapped[6][0]
+            assert ident not in (L.TS1_ID, L.TS2_ID)
+            v._unit("os_unknown", a, dict(symbol=ident, phase=u.info.get("phase")))
+        elif u.kind == "idle":
+            assert all(b == 0 for b, _ in mapped)
+            v.idle(len(mapped))
+        elif u.kind == "skp":
+            v.skp(u.info["n"])
+        elif u.kind == "dllp":
+            v.dllp(u.info["dllp"], body=bytes(b for b, _ in mapped[1:-1]))
+        elif u.kind == "tlp":
+            v.raw_tlp_bytes(bytes(b for b, _ in mapped[1:-1]))
+        else:
+            raise AssertionError(f"inverted_view: {u.kind} not modelled")
+    return v
+
+
+@dataclass
+class RuleLinkFixture:
+    name: str            # <name>_<side>_<timescale>
+    proves: str
+    build: object        # build(down: Side, up: Side)
+    timescale: tuple
+    params: dict
+    scrambled: bool
+    violations: tuple    # what link_rule_violations must return, exactly
+    invert_up: bool = False
+    decoder: str = "ferrite.pcie_serial"
+
+
+def rule_link(name: str, proves: str, params: dict, scrambled: bool = True, violations: tuple = (),
+              invert_up: bool = False, timescale: tuple = (10, "ps")):
+    def wrap(fn):
+        FIXTURES.append(RuleLinkFixture(name, proves, fn, timescale, params, scrambled, violations, invert_up))
+        return fn
+    return wrap
+
+
+def make_rule_link(fx: RuleLinkFixture) -> dict[str, str]:
+    down = Side("dsp", fx.scrambled, n_fts=24)
+    up = Side("usp", fx.scrambled, n_fts=40)
+    fx.build(down, up)
+    got = link_rule_violations(down, up)
+    assert got == list(fx.violations), f"{fx.name}: link rules: {got}"
+    fpt = L.fs_per_tick(*fx.timescale)
+    sides = []
+    for sd in (down, up):
+        st = sd.st
+        st.finish()
+        line = L.transmit(st, fpt)
+        if fx.invert_up and sd is up:
+            view = inverted_view(st)
+            view.finish()
+            vline = L.transmit(view, fpt)
+            assert vline.end_fs == line.end_fs and \
+                vline.changes == [(t, L._flip(v) if v in "01" else v) for t, v in line.changes], \
+                f"{fx.name}: the inverted view is not the complement of the line"
+            st, line = view, vline
+        sides.append((sd.name, st, line, L.SerialNames(scope=("tb", sd.name), line="txp")))
+    text, paths = L.write_serial_link_vcd([(ln, nm) for _, _, ln, nm in sides], fx.timescale)
+    files: dict[str, str] = {}
+    suffix = f"{fx.timescale[0]}{fx.timescale[1]}"
+    for (side, st, line, _), path, ident in zip(sides, paths, ("!", '"')):
+        samples = L.host_line_samples(text, fpt, ident)
+        dedup = [s for k, s in enumerate(samples) if k == 0 or s[1] != samples[k - 1][1]]
+        assert dedup == line.changes, f"{fx.name} {side}: host samples differ from the transmitted changes"
+        stem = f"{fx.name}_{side}_{suffix}"
+        txs = L.expected_serial(st, line, samples, fx.decoder, fx.params)
+        files[f"{stem}.vcd"] = text
+        files[f"{stem}.bindings.json"] = L.bindings_json(fx.decoder, {"line": path}, fx.params)
+        files[f"{stem}.expected.json"] = L.canonical(txs, fpt)
+    return files
+
+
+GEN1 = {"rate": "gen1", "scrambling": "on"}
+GEN2 = {"rate": "gen2", "scrambling": "on"}
+
+
+def both(down: Side, up: Side, fn) -> None:
+    fn(down)
+    fn(up)
+
+
+def configure(down: Side, up: Side, complete: tuple = (18, 18)) -> None:
+    """Configuration with the Downstream Port proposing Link 0, Lane 0, as in
+    serial_link_x1_gen2, then Configuration.Complete (TS2 0/0, `complete`
+    TS2 per side) and Configuration.Idle (32 idle symbols, or as many as keep
+    the sides in step)."""
+    both(down, up, lambda s: s.set("configuration.linkwidth"))
+    down.ts("ts1", 0, None, 8)
+    up.ts("ts1", None, None, 4)
+    up.ts("ts1", 0, None, 4)
+    both(down, up, lambda s: s.set("configuration.lanenum"))
+    down.ts("ts1", 0, 0, 8)
+    up.ts("ts1", 0, None, 4)
+    up.ts("ts1", 0, 0, 4)
+    both(down, up, lambda s: s.set("configuration.complete"))
+    down.ts("ts2", 0, 0, complete[0])
+    up.ts("ts2", 0, 0, complete[1])
+    both(down, up, lambda s: s.set("configuration.idle"))
+    longest = max(complete)
+    down.idle(32 + 16 * (longest - complete[0]))
+    up.idle(32 + 16 * (longest - complete[1]))
+
+
+def dl_up(sd: Side) -> None:
+    """L0: InitFC1 and InitFC2 for P, NP and Cpl."""
+    sd.set("l0")
+    credits = {"p": (32, 256), "np": (32, 0), "cpl": (0, 0)}
+    for phase in ("initfc1", "initfc2"):
+        for fc in ("p", "np", "cpl"):
+            sd.dllp(Dllp(f"{phase}_{fc}", hdr=credits[fc][0], data=credits[fc][1]))
+
+
+def recover(down: Side, up: Side, lock: tuple = (10, 10), cfg: tuple = (18, 18), idle: tuple = (32, 32),
+            rate: int = 0x02) -> None:
+    """Recovery at the current rate, no speed change: RcvrLock (TS1 0/0),
+    RcvrCfg (TS2 0/0), Recovery.Idle; counts per side."""
+    both(down, up, lambda s: s.set("recovery.rcvrlock"))
+    down.ts("ts1", 0, 0, lock[0], rate=rate)
+    up.ts("ts1", 0, 0, lock[1], rate=rate)
+    both(down, up, lambda s: s.set("recovery.rcvrcfg"))
+    down.ts("ts2", 0, 0, cfg[0], rate=rate)
+    up.ts("ts2", 0, 0, cfg[1], rate=rate)
+    both(down, up, lambda s: s.set("recovery.idle"))
+    down.idle(idle[0])
+    up.idle(idle[1])
+
+
+def in_step_end(down: Side, up: Side, extra: int = 16) -> None:
+    """Both lines end on the same symbol."""
+    total = max(down.st.pos(), up.st.pos()) + extra
+    down.end(total)
+    up.end(total)
+
+
+# (a) Conformant training at 2.5 GT/s, both sides: Polling.Active with 1024 TS1 (PAD/PAD) and SKP OSs between them,
+# Polling.Configuration, Configuration (Link 0, Lane 0), Configuration.Complete and Configuration.Idle, DL init,
+# a TLP and its Ack, Recovery without a speed change (RcvrLock, RcvrCfg, Idle) and L0 again. Every state is left
+# as soon as its exit condition holds, plus one TS2: 18 TS2 sent where 17 are the least that give "16 TS2 sent
+# after receiving one" when both sides start their TS2s together.
+@rule_link("serial_link_x1_gen1_training",
+           "x1 link, 2.5 GT/s, conformant: 1024 TS1 in Polling.Active; Configuration.Complete and Recovery.RcvrCfg"
+           " left after 8 TS2 received and 16 sent after one received; SKP OS every 1396 symbol times",
+           GEN1)
+def _(down: Side, up: Side) -> None:
+    for sd in (down, up):
+        sd.begin("gen1", 2 * NS)
+        sd.set("polling.active")
+        sd.ts("ts1", None, None, 1024)
+        sd.set("polling.configuration")
+        sd.ts("ts2", None, None, 18)
+    configure(down, up)
+    both(down, up, dl_up)
+    down.tlp(Tlp("MWr32", 0, length_dw=1, rng_seed=301))       # 24 symbols
+    down.idle(40)
+    up.idle(30)
+    up.dllp(Dllp("ack", seq=0))
+    up.idle(26)
+    recover(down, up)
+    both(down, up, lambda s: s.set("l0"))
+    down.dllp(Dllp("updatefc_p", hdr=8, data=64))
+    up.dllp(Dllp("updatefc_np", hdr=4, data=0))
+    in_step_end(down, up)
+
+
+# (a) negative: the same states, each left early: both sides leave Polling.Active after 64 TS1; the Downstream
+# Port leaves Configuration.Complete after 10 TS2 (8 received, only 9 sent after receiving one) and
+# Recovery.RcvrCfg after 9 TS2 (it enters it 4 TS1 before the Upstream Port: 5 TS2 received, 4 sent after one).
+# The Upstream Port is conformant from Polling.Configuration on; each idle state is long enough for both.
+@rule_link("serial_link_x1_gen1_early_exit",
+           "x1 link, 2.5 GT/s, states left early: Polling.Active after 64 TS1 (both), Configuration.Complete with 9"
+           " TS2 sent after one received, Recovery.RcvrCfg with 5 TS2 received (Downstream Port)",
+           GEN1, violations=(
+               "dsp: left Polling.Active after 64 TS1 sent (< 1024)",
+               "dsp: left configuration.complete after 9 TS2 sent after receiving one (< 16)",
+               "dsp: left recovery.rcvrcfg after 5 TS2 received (< 8)",
+               "dsp: left recovery.rcvrcfg after 4 TS2 sent after receiving one (< 16)",
+               "usp: left Polling.Active after 64 TS1 sent (< 1024)",
+           ))
+def _(down: Side, up: Side) -> None:
+    for sd in (down, up):
+        sd.begin("gen1", 2 * NS)
+        sd.set("polling.active")
+        sd.ts("ts1", None, None, 64)
+        sd.set("polling.configuration")
+        sd.ts("ts2", None, None, 18)
+    configure(down, up, complete=(10, 20))
+    both(down, up, dl_up)
+    recover(down, up, lock=(9, 13), cfg=(9, 20), idle=(16 * 4 + 16 * 11 + 32, 32))
+    both(down, up, lambda s: s.set("l0"))
+    down.dllp(Dllp("updatefc_p", hdr=8, data=64))
+    up.dllp(Dllp("updatefc_np", hdr=4, data=0))
+    in_step_end(down, up)
+
+
+# (b) SKP intervals at 2.5 GT/s, a trace that starts in L0. The Downstream Port's SKP OSs (scheduled by hand) come
+# 1184, 1300 and 1538 symbol times apart (conformant), then 1100 (too early) and 1600 (too late, nothing in
+# progress), 1300, and last one held behind a TLP that is in progress at the 1538th symbol time (allowed: it
+# follows the TLP's END). The Upstream Port's are scheduled every 1384-1400 symbol times.
+@rule_link("serial_link_x1_gen1_skp_interval",
+           "SKP OS intervals: 1184, 1300, 1538 (conformant), 1100 (early), 1600 (late), one held behind a TLP"
+           " in progress at 1538 (allowed); the Upstream Port's all conformant",
+           GEN1, violations=(
+               "dsp: SKP interval 1100 symbol times (< 1180)",
+               "dsp: SKP interval 1600 symbol times (> 1538)",
+           ))
+def _(down: Side, up: Side) -> None:
+    for sd in (down, up):
+        sd.begin("gen1", 2 * NS, skp_first=True)
+    down.auto = False
+
+    def gap(n: int, seq: int) -> None:
+        """The Downstream Port's next SKP OS starts n symbols after the last one."""
+        a = down.ref
+        down.idle(n // 2 - 4)
+        down.dllp(Dllp("updatefc_p", hdr=8 + seq, data=64))
+        down.idle(a + n - down.st.pos())
+        down.skp()
+
+    for k, n in enumerate((1184, 1300, 1538, 1100, 1600, 1300)):
+        gap(n, k)
+    a = down.ref
+    down.idle(1500 - 4)
+    t = Tlp("MWr32", 1, length_dw=16, rng_seed=311)            # 84 symbols: 1500..1583 after the last SKP OS
+    down.tlp(t)
+    assert down.st.pos() - 1 >= a + SKP_MAX
+    down.skp()                                                  # held: right after the TLP's END
+    up.idle(down.st.pos() - 40 - up.st.pos())
+    up.dllp(Dllp("ack", seq=1))
+    in_step_end(down, up)
+
+
+def rcvrlock_gen2(down: Side, up: Side, eieos: bool, dsp_ts1: int, usp_ts1: int, cfg: tuple) -> None:
+    """Recovery.RcvrLock at 5.0 GT/s after a speed change: the Downstream Port
+    leaves electrical idle first; the Upstream Port's transmitter follows 576
+    symbol times later. TS1 0/0 with rate id 0x06; with `eieos`, an EIEOS
+    before the first TS1 and after every 32nd (§4.2.6.4.1)."""
+    rate = 0x06
+    for sd in (down, up):
+        sd.set("recovery.rcvrlock")
+    for sd, n in ((down, dsp_ts1), (up, usp_ts1)):
+        if eieos:
+            sd.eieos_ts1(0, 0, rate)
+            left = n - 1
+            while left > 32:
+                sd.ts("ts1", 0, 0, 30, rate=rate)
+                sd.eieos_ts1(0, 0, rate, before=1)
+                left -= 32
+            sd.ts("ts1", 0, 0, left, rate=rate)
+        else:
+            sd.ts("ts1", 0, 0, n, rate=rate)
+    for sd, n in ((down, cfg[0]), (up, cfg[1])):
+        sd.set("recovery.rcvrcfg")
+        sd.ts("ts2", 0, 0, n, rate=rate)
+    total = max(down.st.pos(), up.st.pos() + up.offset)
+    for sd in (down, up):
+        sd.set("recovery.idle")
+        sd.idle(total + 32 - sd.offset - sd.st.pos())
+        sd.set("l0")
+
+
+USP_LATE = 576       # symbol times the Upstream Port's transmitter leaves electrical idle after the Downstream Port's
+
+
+def gen2_tail(down: Side, up: Side) -> None:
+    down.dllp(Dllp("updatefc_p", hdr=8, data=64))
+    down.tlp(Tlp("MWr32", 0, length_dw=2, rng_seed=321))
+    down.idle(40)
+    up.dllp(Dllp("updatefc_np", hdr=4, data=0))
+    up.idle(30)
+    up.dllp(Dllp("ack", seq=0))
+    total = max(down.st.pos(), up.st.pos() + USP_LATE) + 16
+    down.end(total)
+    up.end(total - USP_LATE)
+
+
+# (c) Recovery.RcvrLock at 5.0 GT/s after a speed change: the Downstream Port sends EIEOS + 32 TS1 + EIEOS ... and
+# leaves RcvrLock once 8 of the Upstream Port's TS1 have arrived (44 TS1); the Upstream Port starts 576 symbol
+# times later, EIEOS first, and leaves after 9 TS1. RcvrCfg (TS2 0/0) and Recovery.Idle as in (a); never 32
+# TS1/TS2 since the last EIEOS in RcvrCfg, so it holds whether TS2s continue the count or not.
+@rule_link("serial_link_x1_gen2_rcvrlock_eieos",
+           "5.0 GT/s Recovery.RcvrLock: EIEOS before the first TS1 and after every 32 TS1 (both sides);"
+           " the Upstream Port 576 symbol times late; RcvrCfg and Idle conformant",
+           GEN2)
+def _(down: Side, up: Side) -> None:
+    up.offset = USP_LATE
+    down.begin("gen2", 2 * NS)
+    up.begin("gen2", 2 * NS + USP_LATE * 10 * L.UI_FS["gen2"])
+    rcvrlock_gen2(down, up, eieos=True, dsp_ts1=44, usp_ts1=9, cfg=(18, 18))
+    gen2_tail(down, up)
+
+
+# (c) negative: the same Recovery with no EIEOS at all.
+@rule_link("serial_link_x1_gen2_rcvrlock_no_eieos",
+           "5.0 GT/s Recovery.RcvrLock without EIEOS: none before the first TS1 (both sides), none after 32 TS1"
+           " (Downstream Port)",
+           GEN2, violations=(
+               "dsp: no EIEOS before the first TS1 of recovery.rcvrlock",
+               "dsp: no EIEOS after TS1 32 of recovery.rcvrlock (32 since the last)",
+               "usp: no EIEOS before the first TS1 of recovery.rcvrlock",
+           ))
+def _(down: Side, up: Side) -> None:
+    up.offset = USP_LATE
+    down.begin("gen2", 2 * NS)
+    up.begin("gen2", 2 * NS + USP_LATE * 10 * L.UI_FS["gen2"])
+    rcvrlock_gen2(down, up, eieos=False, dsp_ts1=44, usp_ts1=9, cfg=(19, 18))
+    gen2_tail(down, up)
+
+
+def l0s_body(down: Side, up: Side, dsp_fts: int) -> None:
+    """A trace that starts in L0 at 2.5 GT/s: Recovery (no speed change; its TS1/TS2 advertise N_FTS 24 from
+    the Downstream Port and 40 from the Upstream Port), then each side enters L0s (EIOS, 40 ns electrical idle)
+    and leaves it: FTS, one SKP OS, idle, a DLLP."""
+    for sd in (down, up):
+        sd.begin("gen1", 2 * NS, skp_first=True)
+        sd.idle(8)
+    down.dllp(Dllp("updatefc_p", hdr=8, data=64))
+    up.dllp(Dllp("updatefc_np", hdr=4, data=0))
+    both(down, up, lambda s: s.idle(40))
+    recover(down, up)
+    both(down, up, lambda s: s.set("l0"))
+    down.dllp(Dllp("ack", seq=0))
+    up.dllp(Dllp("ack", seq=0))
+    both(down, up, lambda s: s.idle(24))
+    down.l0s(40 * NS, dsp_fts)
+    down.idle(8)
+    down.dllp(Dllp("updatefc_p", hdr=9, data=64))
+    down.idle(24)
+    up.idle(200)
+    up.l0s(40 * NS, 24)
+    up.idle(8)
+    up.dllp(Dllp("updatefc_np", hdr=5, data=0))
+    up.idle(24)
+
+
+# (d) L0s exit at 2.5 GT/s with at least the advertised N_FTS: the Downstream Port sends 40 FTS (the Upstream
+# Port advertised 40), the Upstream Port 24 (the Downstream Port advertised 24), each then one SKP OS.
+@rule_link("serial_link_x1_gen1_l0s_nfts",
+           "L0s exit: FTS x N_FTS advertised by the other side (40 and 24), then one SKP OS; N_FTS from Recovery",
+           GEN1)
+def _(down: Side, up: Side) -> None:
+    l0s_body(down, up, dsp_fts=40)
+
+
+# (d) negative: the Downstream Port leaves L0s with 20 FTS where the Upstream Port advertised 40.
+@rule_link("serial_link_x1_gen1_l0s_short",
+           "L0s exit with too few FTS: the Downstream Port sends 20 where the Upstream Port advertised 40",
+           GEN1, violations=("dsp: L0s exit with 20 FTS (< N_FTS 40)",))
+def _(down: Side, up: Side) -> None:
+    l0s_body(down, up, dsp_fts=20)
+
+
+# (e) The Upstream Port's pair is swapped (§4.2.4.4) and the decoder runs without invert: its TS2s from
+# Polling.Configuration on arrive with symbols 6-15 D26.5 (0xBA) and its TS1s with D21.5 (0xB5), so each is an
+# unknown ordered set; K symbols and D0.0 (idle) read the same either way; DLLP bytes change. Unscrambled,
+# scrambling=off; the Downstream Port's line is the true polarity. Conformant otherwise (from
+# Polling.Configuration).
+@rule_link("serial_link_x1_gen1_polarity",
+           "Upstream Port line inverted, decoded without invert: TS identifiers arrive as D26.5/D21.5 (unknown"
+           " ordered sets); the Downstream Port's line decodes normally",
+           {"rate": "gen1", "scrambling": "off"}, scrambled=False, invert_up=True)
+def _(down: Side, up: Side) -> None:
+    for sd in (down, up):
+        sd.begin("gen1", 2 * NS)
+        sd.set("polling.configuration")
+        sd.ts("ts2", None, None, 18)
+    configure(down, up)
+    both(down, up, dl_up)
+    in_step_end(down, up)
+
+
 # ── multi-lane links (SPEC §12) ──────────────────────────────────────────────
 #
 # Per-lane buses data/datak, data1/datak1, ... named like a PIPE dump
@@ -2519,6 +3213,104 @@ def _(lk: M.Link) -> None:
     lk.idle_rows(2)
 
 
+# Both directions of an x4 link (§4.2.4.7 lane-to-lane de-skew), each dumped where lane skew exists: at the
+# receiving port's PIPE interface. "down" is what the Downstream Port sends, as the Upstream Port's RxData/RxDataK
+# (tb.usp.*); "up" the reverse (tb.dsp.*). Each port has its own pclk in the same VCD. A receiver must tolerate
+# 20 ns of lane-to-lane skew at 2.5 GT/s (5 symbol times of 4 ns) and 8 ns at 5.0 GT/s (4 of 2 ns); the
+# decoder's max_skew (8 symbols) covers both, so it aligns every case and reports the offsets in lanes_aligned.
+
+@dataclass
+class MlLinkFixture:
+    name: str                   # <name>_<down|up>_w<8n>_<timescale>
+    proves: str
+    n: int
+    clk: Clocking
+    skew: dict                  # "down"/"up" -> per-lane skew in symbols
+    build: object               # build(lk, direction)
+    params: dict = field(default_factory=dict)
+    decoder: str = "ferrite.pcie_pipe"
+
+
+def ml_link(name: str, proves: str, n: int, clk: Clocking, skew: dict, params: dict | None = None):
+    def wrap(fn):
+        FIXTURES.append(MlLinkFixture(name, proves, n, clk, skew, fn, params or {}, f"ferrite.pcie_pipe_w{8 * n}"))
+        return fn
+    return wrap
+
+
+def make_ml_link(fx: MlLinkFixture) -> dict[str, str]:
+    decoder = fx.decoder
+    names = M.vcd_names(4, "rx", {})
+    built = []
+    base = 0
+    for direction, rx_port in (("down", "usp"), ("up", "dsp")):
+        lk = M.Link(4, fx.n, False, fx.skew[direction])
+        fx.build(lk, direction)
+        lay = lk.finish()
+        tr = M.write_vcd(lay, fx.clk, names, scope=("tb", rx_port), id_base=base)
+        base += len(names)
+        M.check_host(lay, tr, fx.clk, names, f"{fx.name} {direction}")
+        built.append((direction, lk, lay, tr))
+    assert built[0][2].count == built[1][2].count, "both directions must end on the same edge"
+    text = M.merge_vcds([tr.text for _, _, _, tr in built])
+    fpt = L.fs_per_tick(*fx.clk.timescale)
+    suffix = f"{fx.clk.timescale[0]}{fx.clk.timescale[1]}"
+    files: dict[str, str] = {}
+    for direction, lk, lay, tr in built:
+        _, tfs, pfs = M.edge_times(fx.clk, lay.count)
+        txs = M.expected(lk, lay, tfs, pfs, decoder, fx.params, [], None)
+        stem = f"{fx.name}_{direction}_w{8 * fx.n}_{suffix}"
+        paths = {s: tr.paths[s] for s, _ in names}
+        files[f"{stem}.vcd"] = text
+        files[f"{stem}.bindings.json"] = L.bindings_json(decoder, paths, fx.params)
+        files[f"{stem}.expected.json"] = L.canonical(txs, fpt)
+    return files
+
+
+def skew_link_body(lk: M.Link, direction: str) -> None:
+    """A trace that starts in L0 (the link from SKP, §12.5 rule 2): SKP OSs 1400 symbol times apart (§4.2.7),
+    flow control, TLPs one way and Acks the other, all on 4 lanes."""
+    lk.idle_rows(2)
+    lk.skp()
+    lk.idle_rows(4)
+    if direction == "down":
+        lk.log.dllp(Dllp("updatefc_p", hdr=8, data=64))
+        lk.log.tlp(Tlp("MWr32", 0, length_dw=1, rng_seed=501))      # 24 symbols, 6 rows
+        lk.log.tlp(Tlp("MRd32", 1, rng_seed=502))                   # 20 symbols, 5 rows
+        lk.idle_rows(1400 - 4 - 4 - 2 - 6 - 5)
+    else:
+        lk.idle_rows(6)
+        lk.log.dllp(Dllp("updatefc_np", hdr=4, data=0))
+        lk.log.dllp(Dllp("ack", seq=1))
+        lk.idle_rows(1400 - 4 - 4 - 6 - 2 - 2)
+    lk.skp()
+    lk.idle_rows(4)
+    lk.log.dllp(Dllp("updatefc_p" if direction == "down" else "updatefc_np", hdr=9, data=64))
+    lk.idle_rows(8)
+
+
+# 2.5 GT/s, 16-bit PIPE at 125 MHz (8 ns per edge, 4 ns per symbol): the Downstream Port's lanes arrive with skew up
+# to 4 symbols (16 ns, within 20 ns), the Upstream Port's up to 6 (24 ns, beyond).
+@ml_link("pipe_x4_link_skew_gen1",
+         "x4, 2.5 GT/s, both directions at the receivers' PIPE: down skew 4 symbols (16 ns, within 20 ns),"
+         " up skew 6 (24 ns, beyond); offsets in lanes_aligned",
+         2, Clocking((10, "ps"), period=800), {"down": [0, 2, 4, 1], "up": [0, 6, 3, 1]},
+         params={"scrambling": "off"})
+def _(lk: M.Link, direction: str) -> None:
+    skew_link_body(lk, direction)
+
+
+# 5.0 GT/s, 16-bit PIPE at 250 MHz (4 ns per edge, 2 ns per symbol): down skew up to 3 symbols (6 ns, within 8 ns),
+# up skew up to 5 (10 ns, beyond).
+@ml_link("pipe_x4_link_skew_gen2",
+         "x4, 5.0 GT/s, both directions at the receivers' PIPE: down skew 3 symbols (6 ns, within 8 ns),"
+         " up skew 5 (10 ns, beyond); offsets in lanes_aligned",
+         2, Clocking((10, "ps"), period=400), {"down": [0, 1, 3, 2], "up": [0, 5, 2, 1]},
+         params={"scrambling": "off"})
+def _(lk: M.Link, direction: str) -> None:
+    skew_link_body(lk, direction)
+
+
 def make_ml(fx: MlFixture) -> dict[str, str]:
     lk = M.Link(fx.bound, fx.n, fx.scrambled, fx.skew)
     fx.build(lk)
@@ -2567,6 +3359,10 @@ def make(fx: Fixture) -> dict[str, str]:
         return make_serial(fx)
     if isinstance(fx, LinkFixture):
         return make_link(fx)
+    if isinstance(fx, RuleLinkFixture):
+        return make_rule_link(fx)
+    if isinstance(fx, MlLinkFixture):
+        return make_ml_link(fx)
     if isinstance(fx, MlFixture):
         return make_ml(fx)
     st = Stream(fx.lanes, scrambled=fx.scrambled)
