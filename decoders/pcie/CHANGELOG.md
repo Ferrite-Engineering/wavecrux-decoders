@@ -26,7 +26,9 @@ All notable changes to the PCIe decoders (`wcx_pcie`). The format is
   header, framing token, SDP, STP Frame CRC or parity, STP length, EDB,
   EDS position, ordered set without EDS, data after EDS, lanes
   disagreeing); `lanes_aligned` with per-lane offsets, `lane_skew` and
-  `lane_mismatch` on a multi-lane link; `not_decoded` runs, `block_short`
+  `lane_mismatch` on a multi-lane link, which keeps the logical lane order
+  it trained with at 2.5 GT/s (a reversed link descrambles each lane with
+  its logical lane's seed); `not_decoded` runs, `block_short`
   and `no_block`. The serial line decoders stay 8b/10b; 16.0 GT/s is not
   decoded. Needed first by the Pro 8.0 GT/s link analysis.
 - The shared plumbing accepts up to 160 signals per decoder (was 128): a

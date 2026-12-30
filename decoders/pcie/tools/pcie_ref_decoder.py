@@ -1302,6 +1302,7 @@ def decode_serial(vcd: str, bindings: dict) -> tuple[int, list[Tx]]:
 G3_SEEDS = (0x1DBFBC, 0x0607BB, 0x1EC760, 0x18C0DB, 0x010F12, 0x19CFC9, 0x0277CE, 0x1BB807)
 G3_FERR = {
     "sync_header": "A block's sync header is 01 (ordered set) or 10 (data).",
+    "sync_header_lanes": "Every lane of a link sends the same kind of block at once.",
     "token": "A data stream holds only IDL, SDP, STP, EDB and EDS tokens and the packets they start.",
     "sdp": "The SDP token is 0xF0 followed by 0xAC.",
     "stp_crc": "The STP token's Frame CRC and Frame Parity do not match its Length.",
@@ -1351,23 +1352,143 @@ def g3_fcrc(length: int) -> int:
     return sum((bin(length & m).count("1") & 1) << i for i, m in enumerate(sets))
 
 
-class G3Ref:
-    """One lane at 8.0 GT/s, emitting into the winning 8b/10b pipeline `pl`
-    (its stretch, sequence tracking and output)."""
+G3_OS_NAMES = {"ts1": "TS1", "ts2": "TS2", "skp": "SKP", "fts": "FTS", "eios": "EIOS", "eieos": "EIEOS",
+               "sds": "SDS", "unknown": "unknown"}
 
-    def __init__(self, pl: Pipeline, scr_off: bool, show_idle: bool, coalesce: bool) -> None:
+
+class G3Lane:
+    """One lane of the link at 8.0 GT/s: block assembly (SPEC §13.3) and the
+    lane's own descrambler (§13.4). Complete blocks wait in `q` for the
+    link's rounds (§13.7)."""
+
+    def __init__(self, ref: "G3Ref", phys: int, logical: int) -> None:
+        self.ref = ref
+        self.phys = phys
+        self.seed = G3_SEEDS[logical % 8]
+        self.lfsr = self.seed
+        self.synced = ref.scr_off
+        self.cur = None             # [sh, syms, times, want, e1, index]
+        self.started = False
+        self.nb = None              # [count, start, end]
+        self.q: list = []           # complete blocks, oldest first
+
+    def suffix(self) -> str:
+        return f" (lane {self.phys})" if self.ref.bound > 1 else ""
+
+    def lane_field(self) -> list:
+        return [("lane", self.phys)] if self.ref.bound > 1 else []
+
+    def end_nb(self) -> None:
+        if self.nb is not None:
+            c, a, b = self.nb
+            self.nb = None
+            self.ref.side(Tx(a, b, f"Symbols outside a block ({c} symbols){self.suffix()}", True,
+                             [("type", "no_block"), ("symbols", c)] + self.lane_field() +
+                             [("error", "Symbols arrived with no block open (startblock was not set).")]))
+
+    def edge(self, gap: str | None, dv: bool, sb: bool, sh: int, data: int, n: int, k: int, tfs: int,
+             p: int) -> None:
+        if gap is not None:
+            self.cur = None
+            self.started = False
+            self.end_nb()
+            return
+        if not dv:
+            return
+        if sb:
+            self.end_nb()
+            if self.cur is not None:
+                c = len(self.cur[1])
+                self.ref.side(Tx(self.cur[2][0][0], self.cur[2][-1][1],
+                                 f"Block cut short ({c} symbols){self.suffix()}", True,
+                                 [("type", "block_short"), ("symbols", c)] + self.lane_field() +
+                                 [("error", "A new block started before the previous one had all its symbols.")]))
+            self.cur = [sh, [], [], 16, False, k * n]
+            self.started = True
+        for j in range(n):
+            st = tfs + (j * p) // n
+            b = (data >> (8 * j)) & 0xFF
+            if self.cur is None:
+                if self.started:
+                    if self.nb is None:
+                        self.nb = [0, st, 0]
+                    self.nb[0] += 1
+                    self.nb[2] = st + p // n
+                continue
+            c = self.cur
+            c[1].append(b)
+            c[2].append((st, st + p // n))
+            m = len(c[1])
+            if c[0] == 1 and c[1][0] == 0xAA:
+                if m == 1:
+                    c[3] = 21
+                elif not c[4] and b == 0xE1:
+                    c[4] = True
+                    c[3] = m + 3
+                elif not c[4] and b != 0xAA:
+                    c[3] = max(16, m)
+            if m >= c[3]:
+                self.cur = None
+                self.q.append(self.descramble(c))
+                if self.ref.w == 1:
+                    self.ref.rounds(0, True)     # x1: every block is its own round, at once
+
+    def descramble(self, c: list) -> dict:
+        sh, syms, times, _, e1, index = c
+        was_synced = self.synced
+        p = list(syms)
+        if sh != 1:
+            for i in range(16):
+                key, self.lfsr = g3_key(self.lfsr)
+                if sh == 2 and not self.ref.scr_off:
+                    p[i] ^= key
+            kind = "data"
+        elif syms[0] == 0xAA:
+            kind = "unknown"
+            if e1:
+                m = syms.index(0xE1)
+                kind = "skp"
+                lfsr = ((syms[m + 1] & 0x7F) << 16) | (syms[m + 2] << 8) | syms[m + 3]
+                if not self.synced:
+                    self.lfsr, self.synced = lfsr, True
+        else:
+            keys = []
+            for _ in range(16):
+                key, self.lfsr = g3_key(self.lfsr)
+                keys.append(key)
+            if syms[0] in (0x1E, 0x2D) and not self.ref.scr_off:
+                for i in range(1, 14):
+                    p[i] ^= keys[i]
+            kind = G3Ref.classify(p, was_synced)
+            if kind == "eieos":
+                self.lfsr, self.synced = self.seed, True
+        return {"sh": sh, "kind": kind, "p": p, "times": times, "index": index, "synced": was_synced}
+
+
+class G3Ref:
+    """The link at 8.0 GT/s (SPEC §13), emitting into the winning 8b/10b
+    pipeline `pl` (its stretch, sequence tracking and output). The link is
+    every bound lane in physical order (§13.7 when no link was decided: this
+    reference decoder has no 8b/10b lane layer)."""
+
+    def __init__(self, pl: Pipeline, scr_off: bool, show_idle: bool, coalesce: bool, bound: int = 1,
+                 max_skew: int = 8) -> None:
         self.pl = pl
         self.scr_off = scr_off
         self.show_idle = show_idle
         self.coalesce = coalesce
+        self.bound = bound
+        self.w = bound
+        self.max_skew = max_skew
         self.begin()
 
     def begin(self) -> None:
-        self.cur = None             # [sh, syms, times, want, e1]
-        self.started = False
-        self.nb = None              # [count, start, end]
-        self.lfsr = G3_SEEDS[0]
-        self.synced = self.scr_off
+        self.lanes = [G3Lane(self, l, l) for l in range(self.w)]
+        self.aligned = False
+        self.last_offs = None
+        self.skp_retake = False
+        self.skew_reported = False
+        self.mm_last: dict = {}
         self.state = "none"
         self.tok = []               # symbols of the token or packet being read: (byte, s, e)
         self.tok_kind = None        # None, "sdp", "dllp", "stp", "tlp", "peek", "edb"
@@ -1560,57 +1681,130 @@ class G3Ref:
         self.pl.end_stretch()
         self.state = "none"
 
-    # blocks
-    def block(self, sh: int, syms: list, times: list, e1: bool) -> None:
-        was_synced = self.synced
-        p = list(syms)
-        s0, e0 = times[0][0], times[-1][1]
-        if sh != 1:
-            for i in range(16):
-                key, self.lfsr = g3_key(self.lfsr)
-                if sh == 2 and not self.scr_off:
-                    p[i] ^= key
-            kind = "data"
-        elif syms[0] == 0xAA:
-            kind = "unknown"
-            if e1:
-                m = syms.index(0xE1)
-                kind = "skp"
-                lfsr = ((syms[m + 1] & 0x7F) << 16) | (syms[m + 2] << 8) | syms[m + 3]
-                if not self.synced and not self.scr_off:
-                    self.lfsr, self.synced = lfsr, True
-        else:
-            keys = []
-            for _ in range(16):
-                key, self.lfsr = g3_key(self.lfsr)
-                keys.append(key)
-            if syms[0] in (0x1E, 0x2D) and not self.scr_off:
-                for i in range(1, 14):
-                    p[i] ^= keys[i]
-            kind = self.classify(p, was_synced)
-            if kind == "eieos":
-                self.lfsr, self.synced = G3_SEEDS[0], True
-        if sh in (0, 3):
-            shs = "0b" + format(sh, "02b")
-            self.end_nd()
-            self.close("framing error")
-            self.framing("sync_header", [("sync_header", shs)], s0, e0, f"Framing error: sync header {shs}")
-            return
+    # rounds (SPEC §13.7)
+    def rounds(self, nxt: int, final: bool) -> None:
+        """Forms every round the lanes can make; `nxt` is the next symbol
+        index, `final` at the end of the period or trace (no lane pending)."""
+        top = self.max_skew
+        while True:
+            have = [ln for ln in self.lanes if ln.q]
+            if not have:
+                return
+            c = min(ln.q[0]["index"] for ln in have)
+            if self.w > 1 and not final:
+                for ln in self.lanes:
+                    if ln.cur is not None and ln.cur[5] <= c + top:
+                        return
+                    if ln.cur is None and nxt <= c + top:
+                        return
+            members = {l: ln.q.pop(0) for l, ln in enumerate(self.lanes) if ln.q and ln.q[0]["index"] <= c + top}
+            self.round(members)
+
+    def lists(self, members: dict) -> tuple | None:
+        """§12.9 links and lanes: one entry per bound lane, physical order."""
+        if self.bound <= 1:
+            return None
+        by_phys = {ln.phys: l for l, ln in enumerate(self.lanes)}
+
+        def entry(p: int, pos: int) -> str:
+            l = by_phys.get(p)
+            if l is None or l not in members or members[l]["kind"] not in ("ts1", "ts2"):
+                return "-"
+            v = members[l]["p"][pos]
+            return "PAD" if v == 0xF7 else str(v)
+
+        return (tuple(entry(p, 1) for p in range(self.bound)), tuple(entry(p, 2) for p in range(self.bound)))
+
+    def skp_counts(self, members: dict) -> list:
+        by_phys = {ln.phys: l for l, ln in enumerate(self.lanes)}
+        out = []
+        for p in range(self.bound):
+            l = by_phys.get(p)
+            if l is None or l not in members or members[l]["kind"] != "skp":
+                out.append("-")
+            else:
+                out.append(str(members[l]["p"].index(0xE1)))
+        return out
+
+    def round(self, members: dict) -> None:
+        w = self.w
+        present = sorted(members)
+        ref = present[0]
+        rb = members[ref]
+        s_all = min(b["times"][0][0] for b in members.values())
+        e_all = max(b["times"][-1][1] for b in members.values())
+        if w > 1:
+            if len(present) == w:
+                base = min(b["index"] for b in members.values())
+                offs = [members[l]["index"] - base for l in range(w)]
+                if self.skp_retake and self.aligned:
+                    self.last_offs = offs
+                elif not self.aligned or offs != self.last_offs:
+                    if self.pl.kind == "pipe":
+                        o = ",".join(map(str, offs))
+                        self.side(Tx(s_all, e_all, f"Lanes aligned x{w} (offsets {o})", False,
+                                     [("type", "lanes_aligned"), ("width", w), ("offsets", o)]))
+                    self.aligned = True
+                    self.skew_reported = False
+                    self.last_offs = offs
+                self.skp_retake = all(b["kind"] == "skp" for b in members.values())
+            else:
+                absent = self.lanes[next(l for l in range(w) if l not in members)].phys
+                if self.aligned or not self.skew_reported:
+                    self.side(Tx(s_all, e_all, f"Lanes not aligned (lane {absent})", True,
+                                 [("type", "lane_skew"), ("lane", absent),
+                                  ("error", "The lane did not line up with the other lanes of the link.")]))
+                    self.skew_reported = True
+                if self.aligned:
+                    self.aligned = False
+                    self.stream_break(None)
+                return
+        for l in present:
+            b = members[l]
+            sh = b["sh"]
+            if sh in (0, 3) or sh != rb["sh"]:
+                ln = self.lanes[l]
+                shs = "0b" + format(sh, "02b")
+                s0, e0 = b["times"][0][0], b["times"][-1][1]
+                self.end_nd()
+                self.close("framing error")
+                if sh in (0, 3):
+                    self.framing("sync_header", [("sync_header", shs)] + ln.lane_field(), s0, e0,
+                                 f"Framing error: sync header {shs}{ln.suffix()}")
+                else:
+                    self.framing("sync_header_lanes", [("sync_header", shs), ("lane", ln.phys)], s0, e0,
+                                 f"Framing error: lane {ln.phys} sync header differs")
+                return
+        kind = rb["kind"]
+        p = rb["p"]
+        s0, e0 = rb["times"][0][0], rb["times"][-1][1]
         if kind != "data":
+            if self.pl.kind == "pipe" and w > 1:
+                for l in present[1:]:
+                    got = members[l]["kind"]
+                    diff = None if got == kind else (G3_OS_NAMES[kind], G3_OS_NAMES[got])
+                    if diff is not None and self.mm_last.get(l) != diff:
+                        b = members[l]
+                        ph, rph = self.lanes[l].phys, self.lanes[ref].phys
+                        self.side(Tx(b["times"][0][0], b["times"][-1][1],
+                                     f"Lane {ph} differs: {diff[1]}, lane {rph} {diff[0]}", True,
+                                     [("type", "lane_mismatch"), ("lane", ph), ("expected", diff[0]),
+                                      ("got", diff[1]), ("error", "The lanes of one link sent different ordered sets.")]))
+                    self.mm_last[l] = diff
             if self.state == "stream":
                 self.end_nd()
                 self.close("framing error")
                 self.framing("os_without_eds", [], s0, e0, "Framing error: ordered set block without EDS")
             self.state = {"sds": "stream", "skp": "join"}.get(kind, "none")
-            if kind in ("ts1", "ts2") and not was_synced:
+            if kind in ("ts1", "ts2") and not rb["synced"]:
                 self.add_nd("unsynced", s0, e0)
                 return
             self.end_nd()
             self.end_idle()
-            self.os_block(kind, p, s0, e0)
+            self.os_block(kind, p, s0, e0, members)
             return
-        if not was_synced:
-            self.add_nd("unsynced", s0, e0)
+        if not all(b["synced"] for b in members.values()):
+            self.add_nd("unsynced", s_all, e_all)
             self.close(None)
             self.state = "none"
             return
@@ -1620,14 +1814,17 @@ class G3Ref:
             self.framing("data_after_eds", [], s0, e0, "Framing error: data block after EDS")
             return
         if self.state == "none":
-            self.add_nd("no_stream", s0, e0)
+            self.add_nd("no_stream", s_all, e_all)
             return
         self.state = "stream"
         self.end_nd()
         for i in range(16):
-            if self.state != "stream":
-                return
-            self.symbol(p[i], times[i][0], times[i][1], i == 15)
+            st = min(members[l]["times"][i][0] for l in range(w))
+            en = max(members[l]["times"][i][1] for l in range(w))
+            for l in range(w):
+                if self.state != "stream":
+                    return
+                self.symbol(members[l]["p"][i], st, en, i == 15 and l == w - 1)
 
     @staticmethod
     def classify(p: list, synced: bool) -> str:
@@ -1645,8 +1842,9 @@ class G3Ref:
             return "fts"
         return "unknown"
 
-    def os_block(self, kind: str, p: list, s: int, e: int) -> None:
+    def os_block(self, kind: str, p: list, s: int, e: int, members: dict) -> None:
         pl = self.pl
+        lists = self.lists(members) if kind in ("ts1", "ts2") else None
         if kind == "unknown":
             self.out(Tx(s, e, "Unknown ordered set", True,
                         [("type", "unknown_os"), ("symbol", h2(p[0])),
@@ -1657,7 +1855,7 @@ class G3Ref:
                 pl.end_stretch()
             return
         if kind in ("ts1", "ts2", "eieos", "fts"):
-            key = (kind, tuple(p[:14]) if kind in ("ts1", "ts2") else None)
+            key = (kind, tuple(p[:14]) if kind in ("ts1", "ts2") else None, lists)
             if self.coalesce and self.osrun is not None and self.osrun[0] == key:
                 self.osrun[2] += 1
                 self.osrun[4] = e
@@ -1670,8 +1868,8 @@ class G3Ref:
                 def make(n, a, b, name=name, kind=kind):
                     return Tx(a, b, f"{name} ×{n}" if n > 1 else name, False, [("type", kind), ("count", n)])
             else:
-                def make(n, a, b, q=q, kind=kind):
-                    return self.ts_tx(kind, q, n, a, b)
+                def make(n, a, b, q=q, kind=kind, lists=lists):
+                    return self.ts_tx(kind, q, n, a, b, lists)
             self.osrun = [key, kind, 1, s, e, make]
             if not self.coalesce:
                 self.end_osrun()
@@ -1679,6 +1877,12 @@ class G3Ref:
         if kind == "skp":
             m = p.index(0xE1)
             lfsr = ((p[m + 1] & 0x7F) << 16) | (p[m + 2] << 8) | p[m + 3]
+            if self.bound > 1:
+                counts = self.skp_counts(members)
+                label = "SKP" if all(c == "12" for c in counts if c != "-") else f"SKP ×{','.join(counts)}"
+                self.out(Tx(s, e, label, False, [("type", "skp"), ("skp_symbols", ",".join(counts)),
+                                                 ("lfsr", f"0x{lfsr:06X}")]))
+                return
             self.out(Tx(s, e, "SKP" if m == 12 else f"SKP ×{m}", False,
                         [("type", "skp"), ("skp_symbols", m), ("lfsr", f"0x{lfsr:06X}")]))
         elif kind == "eios":
@@ -1687,12 +1891,21 @@ class G3Ref:
             self.out(Tx(s, e, "SDS", False, [("type", "sds")]))
 
     @staticmethod
-    def ts_tx(kind: str, p: list, n: int, s: int, e: int) -> Tx:
+    def ts_tx(kind: str, p: list, n: int, s: int, e: int, lists: tuple | None = None) -> Tx:
         num = lambda v: "PAD" if v == 0xF7 else str(v)  # noqa: E731
         rate, ctrl = p[4], p[5]
         gen = "gen3" if rate & 8 else "gen2" if rate & 4 else "gen1"
-        label = f"{kind.upper()}{' ×' + str(n) if n > 1 else ''} link={num(p[1])} lane={num(p[2])} n_fts={p[3]} {gen}"
-        f = [("type", kind), ("count", n), ("link", num(p[1])), ("lane", num(p[2])), ("n_fts", p[3]),
+        if lists is None:
+            ll = f"link={num(p[1])} lane={num(p[2])}"
+            lf = [("link", num(p[1])), ("lane", num(p[2]))]
+        else:
+            links, lanes = lists
+            shown = {x for x in links if x != "-"}
+            ll = (f"link={shown.pop()}" if len(shown) == 1 else f"links={','.join(links)}") + \
+                f" lanes={','.join(lanes)}"
+            lf = [("links", ",".join(links)), ("lanes", ",".join(lanes))]
+        label = f"{kind.upper()}{' ×' + str(n) if n > 1 else ''} {ll} n_fts={p[3]} {gen}"
+        f = [("type", kind), ("count", n)] + lf + [("n_fts", p[3]),
              ("rate_id", h2(rate)), ("training_control", h2(ctrl)), ("hot_reset", bool(ctrl & 1)),
              ("disable_link", bool(ctrl & 2)), ("loopback", bool(ctrl & 4)),
              ("disable_scrambling", bool(ctrl & 8)), ("compliance_receive", bool(ctrl & 16))]
@@ -1712,73 +1925,40 @@ class G3Ref:
         if self.xz is not None:
             a, b, n = self.xz
             self.xz = None
-            self.side(Tx(a, b, "X/Z on data", True, [("type", "unknown_value"), ("edges", n),
-                                                     ("error", ERROR_TEXT["unknown_value"])]))
+            self.side(Tx(a, b, "X/Z on data", True, [("type", "unknown_value"), ("edges", n)] +
+                         self.lanes[0].lane_field() + [("error", ERROR_TEXT["unknown_value"])]))
 
-    def end_nb(self) -> None:
-        if self.nb is not None:
-            c, a, b = self.nb
-            self.nb = None
-            self.side(Tx(a, b, f"Symbols outside a block ({c} symbols)", True,
-                         [("type", "no_block"), ("symbols", c),
-                          ("error", "Symbols arrived with no block open (startblock was not set).")]))
-
-    def edge(self, gap: str | None, dv: bool, sb: bool, sh: int, data: int, n: int, tfs: int, p: int) -> None:
+    def edge(self, ins: list, n: int, k: int, tfs: int, p: int) -> None:
+        """One edge of rate 2: `ins` holds (gap, datavalid, startblock,
+        syncheader, data) per link lane, in logical order."""
         span = (tfs, tfs + ((n - 1) * p) // n + p // n)
-        if gap is not None:
-            self.cur = None
-            self.started = False
-            self.end_nb()
-            if gap == "unknown":
-                if self.xz is None:
-                    self.xz = [span[0], span[1], 0]
-                self.xz[1] = span[1]
-                self.xz[2] += 1
-            else:
-                self.end_xz()
-            self.stream_break(None if gap == "unknown" else gap)
+        all_gap = all(x[0] is not None for x in ins)
+        if not all_gap:
+            self.end_xz()
+        for ln, (gap, dv, sb, sh, data) in zip(self.lanes, ins):
+            ln.edge(gap, dv, sb, sh, data, n, k, tfs, p)
+        self.rounds((k + 1) * n, False)
+        if not all_gap:
             return
-        self.end_xz()
-        if not dv:
-            return
-        if sb:
-            self.end_nb()
-            if self.cur is not None:
-                c = len(self.cur[1])
-                self.side(Tx(self.cur[2][0][0], self.cur[2][-1][1], f"Block cut short ({c} symbols)", True,
-                             [("type", "block_short"), ("symbols", c),
-                              ("error", "A new block started before the previous one had all its symbols.")]))
-            self.cur = [sh, [], [], 16, False]
-            self.started = True
-        for j in range(n):
-            st = tfs + (j * p) // n
-            b = (data >> (8 * j)) & 0xFF
-            if self.cur is None:
-                if self.started:
-                    if self.nb is None:
-                        self.nb = [0, st, 0]
-                    self.nb[0] += 1
-                    self.nb[2] = st + p // n
-                continue
-            c = self.cur
-            c[1].append(b)
-            c[2].append((st, st + p // n))
-            k = len(c[1])
-            if c[0] == 1 and c[1][0] == 0xAA:
-                if k == 1:
-                    c[3] = 21
-                elif not c[4] and b == 0xE1:
-                    c[4] = True
-                    c[3] = k + 3
-                elif not c[4] and b != 0xAA:
-                    c[3] = max(16, k)
-            if k >= c[3]:
-                self.cur = None
-                self.block(c[0], c[1], c[2], c[4])
+        # §13.11: every link lane in a gap is a break, of the reference lane's kind.
+        gap = ins[0][0]
+        if gap == "unknown":
+            if self.xz is None:
+                self.xz = [span[0], span[1], 0]
+            self.xz[1] = span[1]
+            self.xz[2] += 1
+        else:
+            self.end_xz()
+        self.stream_break(None if gap == "unknown" else gap)
+        self.aligned = False
 
     def end(self, why: str) -> None:
-        self.cur = None
-        self.end_nb()
+        """§13.11 end of the period or trace: the no_block runs, the rounds
+        the lanes can still make, the break, the not_decoded and X/Z runs."""
+        for ln in self.lanes:
+            ln.cur = None
+            ln.end_nb()
+        self.rounds(0, True)
         self.stream_break(why)
         self.end_nd()
         self.end_xz()
@@ -1791,26 +1971,59 @@ def _g3_bindings(bindings: dict) -> bool:
 
 
 def decode_g3(vcd: str, bindings: dict) -> tuple[int, list[Tx]]:
-    """SPEC §13 for x1: 8b/10b edges as decode() reads them, 8.0 GT/s edges
-    through G3Ref, rate changes as §13.2 says."""
+    """SPEC §13: 8b/10b edges as decode() reads them (x1 only), 8.0 GT/s
+    edges through G3Ref (x1 to x16, the bound lanes in physical order), rate
+    changes as §13.2 says."""
     decoder = bindings["decoder"]
     kind = "pipe" if decoder.startswith("ferrite.pcie_pipe") else "dll"
     n = int(decoder.rsplit("_w", 1)[1]) // 8
     params = {"scrambling": "auto", "sample_point": "before_edge", "coalesce": True, "show_idle": False,
-              "line_rate": "auto"}
+              "line_rate": "auto", "max_skew": 8}
     params.update(bindings.get("parameters", {}))
     coalesce, show_idle = _flag(params["coalesce"]), _flag(params["show_idle"])
     sb = bindings["signal_bindings"]
+    bound = 1
+    while f"data{bound}" in sb:
+        bound += 1
     fpt, end, changes, _ = read_vcd(vcd, sb)
     width = {"pclk": 1, "data": 8 * n, "datak": n, "rxvalid": 1, "txelecidle": 1, "rxstatus": 3, "rate": 2,
              "startblock": 1, "syncheader": 2, "datavalid": 1}
 
     def val(sample: dict, sig: str) -> str:
         v = sample.get(sig)
-        w = width[sig]
+        w = width[sig.rstrip("0123456789")]
         if v is None:
             return "0" * w
         return v[-w:] if len(v) > w else v
+
+    def lane_sig(base: str, l: int, own_only: bool) -> str | None:
+        """Lane l's signal (§13.1, §12.1): its own when bound, else lane 0's
+        for startblock/syncheader/datavalid; None when neither is bound."""
+        name = base if l == 0 else f"{base}{l}"
+        if name in sb:
+            return name
+        if own_only or l == 0 or base not in sb:
+            return None
+        return base
+
+    def lane_in(src: dict, l: int) -> tuple:
+        gap = None
+        rv, ti = lane_sig("rxvalid", l, True), lane_sig("txelecidle", l, True)
+        if rv is not None and val(src, rv) == "0":
+            gap = "rxvalid"
+        elif ti is not None and val(src, ti) == "1":
+            gap = "txelecidle"
+        d = val(src, "data" if l == 0 else f"data{l}")
+        s_b, s_h, s_d = lane_sig("startblock", l, False), lane_sig("syncheader", l, False), \
+            lane_sig("datavalid", l, False)
+        sbv = val(src, s_b) if s_b else "0"
+        dvv = val(src, s_d) if s_d else "1"
+        shv = val(src, s_h) if s_h else "00"
+        if gap is None and (any(c in "xz" for c in d + sbv + dvv) or
+                            (sbv == "1" and any(c in "xz" for c in shv))):
+            gap = "unknown"
+        clean = lambda s: int(s.replace("x", "0").replace("z", "0"), 2)  # noqa: E731
+        return gap, dvv == "1", sbv == "1", clean(shv), clean(d)
 
     scr = Scrambler(kind, params["scrambling"], coalesce, show_idle)
     g3: G3Ref | None = None
@@ -1818,8 +2031,10 @@ def decode_g3(vcd: str, bindings: dict) -> tuple[int, list[Tx]]:
     last_known = None
     prev = None
     prev_t = None
+    k = -1                          # §12.2: every rising edge counts
     for t, sample in host_samples(changes, end):
         if prev is not None and val(prev, "pclk") == "0" and val(sample, "pclk") == "1":
+            k += 1
             src = prev if params["sample_point"] == "before_edge" else sample
             tfs = t * fpt
             p = 0 if prev_t is None else tfs - prev_t
@@ -1848,31 +2063,21 @@ def decode_g3(vcd: str, bindings: dict) -> tuple[int, list[Tx]]:
                         off = scr.pipes["off"]
                         span = (off.out[-1].start, off.out[-1].end) if off.out else (off.last_sym or (tfs, tfs))
                         scr._lock("off", span, "undetermined")
-                    g3 = G3Ref(scr.pipes[scr.locked], params["scrambling"] == "off", show_idle, coalesce)
+                    g3 = G3Ref(scr.pipes[scr.locked], params["scrambling"] == "off", show_idle, coalesce, bound,
+                               int(params["max_skew"]))
                 elif prev_rate == 2 and rate == 3:
                     g3.end("rate change")
                 elif prev_rate == 3 and rate == 2:
                     g3.begin()
                 prev_rate = rate
                 if rate == 2:
-                    gap = None
-                    if "rxvalid" in sb and val(src, "rxvalid") == "0":
-                        gap = "rxvalid"
-                    elif "txelecidle" in sb and val(src, "txelecidle") == "1":
-                        gap = "txelecidle"
-                    d = val(src, "data")
-                    sbv = val(src, "startblock") if "startblock" in sb else "0"
-                    dvv = val(src, "datavalid") if "datavalid" in sb else "1"
-                    shv = val(src, "syncheader") if "syncheader" in sb else "00"
-                    if gap is None and (any(c in "xz" for c in d + sbv + dvv) or
-                                        (sbv == "1" and any(c in "xz" for c in shv))):
-                        gap = "unknown"
-                    clean = lambda s: int(s.replace("x", "0").replace("z", "0"), 2)  # noqa: E731
-                    g3.edge(gap, dvv == "1", sbv == "1", clean(shv), clean(d), n, tfs, p)
+                    g3.edge([lane_in(src, l) for l in range(bound)], n, k, tfs, p)
                 prev = sample
                 continue
             if prev_rate == 2:
                 g3.end("rate change")
+            if bound > 1:
+                raise NotImplementedError("8b/10b edges on a multi-lane binding (no lane layer here)")
             prev_rate = rate
             gated = None
             if "rxvalid" in sb and val(src, "rxvalid") == "0":

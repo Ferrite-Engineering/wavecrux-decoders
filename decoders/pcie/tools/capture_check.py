@@ -57,9 +57,12 @@ def check() -> list[str]:
 
 
 def multilane(bindings: str) -> bool:
-    """The reference decoder is x1 only; SPEC §12 fixtures bind data1.."""
+    """The reference decoder has no SPEC §12 lane layer: a fixture that binds
+    data1.. is read only when every edge is 8.0 GT/s (line_rate=gen3, §13.7:
+    the link is the bound lanes in physical order)."""
     with open(bindings, encoding="utf-8") as f:
-        return "data1" in json.load(f)["signal_bindings"]
+        b = json.load(f)
+    return "data1" in b["signal_bindings"] and b.get("parameters", {}).get("line_rate") != "gen3"
 
 
 def cross_check(d: str) -> list[str]:

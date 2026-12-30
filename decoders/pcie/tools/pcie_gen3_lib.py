@@ -22,6 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import pcie_fixture_lib as L
+import pcie_multilane_lib as M
 from pcie_fixture_lib import EDB, END, Dllp, Tlp, Tx, Unit, h2, hexb
 
 # ── 1. Protocol references (protocol-notes §10) ──────────────────────────────
@@ -479,15 +480,15 @@ class LEdge:
 @dataclass
 class Plan:
     """What a fixture lays out: per-lane extras before link block j."""
-    skew: dict = field(default_factory=dict)        # physical lane -> leading idle edges
+    skew: dict = field(default_factory=dict)        # logical lane -> leading idle edges
     dv_every: int = 0                               # one datavalid=0 edge after every k blocks
-    before: dict = field(default_factory=dict)      # (lane | None, j) -> list of events
+    before: dict = field(default_factory=dict)      # (logical lane | None, j) -> list of events
     tail: int = 2                                   # idle edges after the last block
 
 
 def layout_lanes(lk: G3Link, n: int, plan: Plan) -> list[list[LEdge]]:
-    """Per logical lane (= physical lane here), the edges of the 8.0 GT/s
-    part. Events before block j: ('gap', kind, edges), ('garbage', edges),
+    """Per logical lane, the edges of the 8.0 GT/s part (the caller puts
+    logical lane l on its physical lane). Events before block j: ('gap', kind, edges), ('garbage', edges),
     ('short', edges) (a block start carrying `edges`*n symbols, then cut),
     ('hold', edges) (datavalid 0)."""
     lanes: list[list[LEdge]] = []
@@ -552,8 +553,9 @@ def layout_lanes(lk: G3Link, n: int, plan: Plan) -> list[list[LEdge]]:
 @dataclass
 class TraceEdge:
     rate: int
-    g1: object = None           # pcie_fixture_lib.Edge for an 8b/10b edge
-    lanes: list | None = None   # LEdge per lane for an 8.0 GT/s edge
+    g1: object = None           # pcie_fixture_lib.Edge for an x1 8b/10b edge
+    lanes: list | None = None   # LEdge per physical lane for an 8.0 GT/s edge
+    ml: tuple | None = None     # (pcie_multilane_lib.Layout, edge) for a multi-lane 8b/10b edge
     t: int = 0
     tfs: int = 0
     pfs: int = 0
@@ -616,7 +618,15 @@ def _sig_list(lanes: int, n: int, names: Names3) -> list:
 def edge_values(e: TraceEdge, lanes: int, n: int, names: Names3) -> dict:
     """What every signal carries for this edge."""
     v: dict = {}
-    if e.g1 is not None:
+    if e.ml is not None:
+        lay, k = e.ml
+        for l in range(lanes):
+            sfx = "" if l == 0 else str(l)
+            lv = M.lane_values(lay, l, k)
+            v["data" + sfx], v["datak" + sfx], v["rxvalid" + sfx] = lv["data"], lv["datak"], lv["rxvalid"]
+            v["startblock" + sfx], v["syncheader" + sfx], v["datavalid" + sfx] = 0, 0, 1
+        v["txelecidle"] = M.lane_values(lay, 0, k)["txelecidle"]
+    elif e.g1 is not None:
         v["data"], v["datak"] = e.g1.data, e.g1.datak
         v["rxvalid"], v["txelecidle"] = e.g1.rxvalid, e.g1.txelecidle
         for l in range(1, lanes):
@@ -772,12 +782,17 @@ def ferr_unit_label(reason: str, info: dict) -> str:
 
 class Expect3:
     """SPEC §13 over a laid-out trace. `edges` is the whole trace, `lk` the
-    transmitter of its 8.0 GT/s period."""
+    transmitter of its 8.0 GT/s period, `order` the physical lane of each of
+    its logical lanes (§13.7: the link the 8b/10b lane layer decided; in
+    physical order when it decided none). Lanes are logical here; labels and
+    fields carry physical numbers (§12.12)."""
 
     def __init__(self, edges: list[TraceEdge], lk: G3Link | None, n: int, decoder: str,
-                 params: dict, rate_bound: bool, bound: int) -> None:
+                 params: dict, rate_bound: bool, bound: int, order: list | None = None) -> None:
         self.edges = edges
         self.lk = lk
+        self.order = list(order) if order is not None else list(range(lk.w if lk is not None else 1))
+        assert lk is None or len(self.order) == lk.w
         self.n = n
         self.pipe = decoder.startswith("ferrite.pcie_pipe")
         self.params = params
@@ -892,19 +907,20 @@ class Expect3:
         started = False
         nb: list | None = None        # [symbols, start, end]
         multi = self.bound > 1
-        suffix = f" (lane {l})" if multi else ""
+        p = self.order[l]
+        suffix = f" (lane {p})" if multi else ""
 
         def end_nb() -> None:
             nonlocal nb
             if nb is not None:
                 c, s, e = nb
-                f = [("type", "no_block"), ("symbols", c)] + ([("lane", l)] if multi else [])
+                f = [("type", "no_block"), ("symbols", c)] + ([("lane", p)] if multi else [])
                 self.side.append(Tx(s, e, f"Symbols outside a block ({c} symbols){suffix}", True,
                                     f + [("error", NO_BLOCK_TEXT)]))
                 nb = None
 
         for k in range(k0, k1):
-            le = self.edges[k].lanes[l]
+            le = self.edges[k].lanes[p]
             if le.gap is not None:
                 cur = None
                 started = False
@@ -917,7 +933,7 @@ class Expect3:
                 end_nb()
                 if cur is not None:
                     c = len(cur[2])
-                    f = [("type", "block_short"), ("symbols", c)] + ([("lane", l)] if multi else [])
+                    f = [("type", "block_short"), ("symbols", c)] + ([("lane", p)] if multi else [])
                     self.side.append(Tx(cur[2][0][0], cur[2][-1][1], f"Block cut short ({c} symbols){suffix}",
                                         True, f + [("error", BLOCK_SHORT_TEXT)]))
                 started = True
@@ -944,11 +960,11 @@ class Expect3:
         breaks = []
         k = k0
         while k < k1:
-            if all(self.edges[k].lanes[l].gap is not None for l in range(w)):
+            if all(self.edges[k].lanes[p].gap is not None for p in self.order):
                 k2 = k
-                while k2 + 1 < k1 and all(self.edges[k2 + 1].lanes[l].gap is not None for l in range(w)):
+                while k2 + 1 < k1 and all(self.edges[k2 + 1].lanes[p].gap is not None for p in self.order):
                     k2 += 1
-                breaks.append((k, k2, self.edges[k].lanes[0].gap))
+                breaks.append((k, k2, self.edges[k].lanes[self.order[0]].gap))
                 k = k2 + 1
             else:
                 k += 1
@@ -1071,7 +1087,7 @@ class Expect3:
                     s, _ = self.edge_span(ka)
                     _, e = self.edge_span(kb)
                     f = [("type", "unknown_value"), ("edges", kb - ka + 1)] + \
-                        ([("lane", 0)] if self.bound > 1 else [])
+                        ([("lane", self.order[0])] if self.bound > 1 else [])
                     self.side.append(Tx(s, e, "X/Z on data", True, f + [("error", L.ERROR_TEXT["unknown_value"])]))
                 do_break(gk)
                 aligned = False
@@ -1099,7 +1115,7 @@ class Expect3:
                         last_offs = offs
                     skp_retake = all(blk.lanes[l].kind == "skp" for l in range(w))
                 else:
-                    absent = [l for l in range(w) if l not in members][0]
+                    absent = self.order[[l for l in range(w) if l not in members][0]]
                     if aligned or not skew_reported:
                         self.side.append(Tx(span_all[0], span_all[1], f"Lanes not aligned (lane {absent})", True,
                                             [("type", "lane_skew"), ("lane", absent), ("error", SKEW_TEXT)]))
@@ -1116,9 +1132,10 @@ class Expect3:
             if bad:
                 l = bad[0]
                 shs = "0b" + format(blk.lanes[l].sh, "02b")
-                f = [("sync_header", shs)] + ([("lane", l)] if self.bound > 1 else [])
+                p = self.order[l]
+                f = [("sync_header", shs)] + ([("lane", p)] if self.bound > 1 else [])
                 framing("sync_header", f, members[l].times[0][0], members[l].times[-1][1],
-                        f"Framing error: sync header {shs}" + (f" (lane {l})" if self.bound > 1 else ""))
+                        f"Framing error: sync header {shs}" + (f" (lane {p})" if self.bound > 1 else ""))
                 resync(blk, present)
                 if blk.stream_a >= 0:
                     skip(blk)
@@ -1131,9 +1148,10 @@ class Expect3:
                         diff = None if got == os_kind else (OS_NAME[os_kind], OS_NAME[got])
                         if diff is not None and mm_last.get(l) != diff:
                             b = members[l]
+                            p, pr = self.order[l], self.order[ref]
                             self.side.append(Tx(b.times[0][0], b.times[-1][1],
-                                                f"Lane {l} differs: {diff[1]}, lane {ref} {diff[0]}", True,
-                                                [("type", "lane_mismatch"), ("lane", l), ("expected", diff[0]),
+                                                f"Lane {p} differs: {diff[1]}, lane {pr} {diff[0]}", True,
+                                                [("type", "lane_mismatch"), ("lane", p), ("expected", diff[0]),
                                                  ("got", diff[1]), ("error", MISMATCH_TEXT)]))
                         mm_last[l] = diff
                 if state == "stream":
@@ -1273,17 +1291,23 @@ class Expect3:
         else:
             self.emit(Tx(s, e, "SDS", False, [("type", "sds")]))
 
-    def _entry(self, blk: LinkBlock, members: dict, l: int, pos: int) -> str:
-        if l >= self.lk.w or l not in members or blk.lanes[l].kind not in ("ts1", "ts2"):
+    def _logical(self, p: int) -> int | None:
+        """The logical lane physical lane p carries, None outside the link."""
+        return self.order.index(p) if p in self.order else None
+
+    def _entry(self, blk: LinkBlock, members: dict, p: int, pos: int) -> str:
+        l = self._logical(p)
+        if l is None or l not in members or blk.lanes[l].kind not in ("ts1", "ts2"):
             return "-"
         v = blk.lanes[l].plain[pos]
         return "PAD" if v == PAD3 else str(v)
 
     def _lists(self, blk: LinkBlock, members: dict) -> tuple | None:
+        """§12.9: one entry per bound lane, in physical order."""
         if self.bound <= 1:
             return None
-        return (tuple(self._entry(blk, members, l, 1) for l in range(self.bound)),
-                tuple(self._entry(blk, members, l, 2) for l in range(self.bound)))
+        return (tuple(self._entry(blk, members, p, 1) for p in range(self.bound)),
+                tuple(self._entry(blk, members, p, 2) for p in range(self.bound)))
 
     def ts_tx(self, p: dict, count: int) -> Tx:
         blk, members, ref, kind = p["blk"], p["members"], p["ref"], p["kind"]
@@ -1331,9 +1355,10 @@ class Expect3:
         lb = blk.lanes[rb.lane]
         lfsr = f"0x{lb.info['lfsr']:06X}"
         if self.bound > 1:
-            counts = [str(blk.lanes[l].info["n_aa"]) if (l < self.lk.w and l in members and
+            lg = [self._logical(p) for p in range(self.bound)]
+            counts = [str(blk.lanes[l].info["n_aa"]) if (l is not None and l in members and
                                                         blk.lanes[l].kind == "skp") else "-"
-                      for l in range(self.bound)]
+                      for l in lg]
             shown = [c for c in counts if c != "-"]
             label = "SKP" if all(c == "12" for c in shown) else f"SKP ×{','.join(counts)}"
             return Tx(s, e, label, False, [("type", "skp"), ("skp_symbols", ",".join(counts)), ("lfsr", lfsr)])

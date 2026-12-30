@@ -3344,6 +3344,8 @@ class G3Build:
     post: Stream | None = None      # and after
     pre_rate: int = 0
     pre_scrambling: str | None = None   # the 8b/10b side's settled mode, if not params'
+    pre_ml: M.Link | None = None    # multi-lane 8b/10b before 8.0 GT/s (instead of `pre`)
+    order: list | None = None       # physical lane of each logical lane at 8.0 GT/s (SPEC §13.7)
 
 
 @dataclass
@@ -3372,17 +3374,25 @@ def make_gen3(fx: G3Fixture) -> dict[str, str]:
     b: G3Build = fx.build(fx)
     edges: list[G3.TraceEdge] = []
     g1_pre = g1_post = None
+    ml_lay = None
+    assert b.pre is None or b.pre_ml is None
     if b.pre is not None:
         b.pre.finish()
         g1_pre = L.build_edges(b.pre)
         edges += [G3.TraceEdge(b.pre_rate, g1=e) for e in g1_pre]
+    if b.pre_ml is not None:
+        assert b.pre_ml.B == fx.lanes
+        ml_lay = b.pre_ml.finish()
+        edges += [G3.TraceEdge(b.pre_rate, ml=(ml_lay, k)) for k in range(ml_lay.count)]
     k0 = len(edges)
     g3 = G3.layout_lanes(b.link, fx.n, b.plan)
     if not fx.names.datavalid:
         # The decoder cannot see a datavalid it is not given.
         assert all(e.dv for lane in g3 for e in lane), f"{fx.name}: datavalid 0 but not bound"
+    order = b.order if b.order is not None else list(range(b.link.w))
+    assert sorted(order) == list(range(b.link.w)), "the 8.0 GT/s link covers the bound lanes"
     for k in range(len(g3[0])):
-        edges.append(G3.TraceEdge(2, lanes=[g3[l][k] for l in range(b.link.w)]))
+        edges.append(G3.TraceEdge(2, lanes=[g3[order.index(p)][k] for p in range(b.link.w)]))
     k1 = len(edges)
     if b.post is not None:
         b.post.finish()
@@ -3392,7 +3402,7 @@ def make_gen3(fx: G3Fixture) -> dict[str, str]:
     tr, sigs = G3.write_vcd3(edges, fx.lanes, fx.n, fx.clk, fx.names)
     G3.check_host(edges, tr, sigs, fx.lanes, fx.n, fx.names, fx.name)
 
-    ex = G3.Expect3(edges, b.link, fx.n, fx.decoder, fx.params, fx.names.rate, fx.lanes)
+    ex = G3.Expect3(edges, b.link, fx.n, fx.decoder, fx.params, fx.names.rate, fx.lanes, order)
     segments: list[tuple] = []
     mode = fx.params.get("scrambling", "auto")
     if g1_pre is not None:
@@ -3400,6 +3410,15 @@ def make_gen3(fx: G3Fixture) -> dict[str, str]:
         p1["scrambling"] = b.pre_scrambling or mode
         txs = L.expected(b.pre, g1_pre, fx.decoder, p1)
         segments.append(("g1", txs))
+    if ml_lay is not None:
+        # SPEC §13.2 step 1: the lane layer is emptied as at the end of the
+        # trace (§12.13), which is where the multi-lane model ends it. Its
+        # auto mode is not modelled across the change (M.expected asserts
+        # it never locks undetermined).
+        assert mode != "auto"
+        tfs = [e.tfs for e in edges[:k0]]
+        pfs = [e.pfs for e in edges[:k0]]
+        segments.append(("g1", M.expected(b.pre_ml, ml_lay, tfs, pfs, fx.decoder, fx.params, [])))
     if mode == "auto" and b.pre_scrambling is not None:
         # SPEC §13.2 step 2: the undetermined notice spans the Rate 8.0 GT/s
         # transaction of the first 8.0 GT/s edge.
@@ -3725,6 +3744,46 @@ def _(fx: G3Fixture) -> G3Build:
     lk.data()
     lk.os("eios")
     return G3Build(lk, G3.Plan(tail=0))   # datavalid is not bound: no idle edges
+
+
+@gen3("pipe_gen3_x4_reversed_w16_1ps",
+      "x4 trained reversed at 2.5 GT/s (Lane order 3,2,1,0), then Recovery to 8.0 GT/s: descrambler seeds by "
+      "logical lane, offsets in logical order, TS and SKP lists and lane numbers physical, data de-striped "
+      "in logical order",
+      "pipe", 2, 4, Clocking((1, "ps"), period=2000),
+      names=G3.Names3(lane_sideband=True), params={"scrambling": "on"})
+def _(fx: G3Fixture) -> G3Build:
+    order = [3, 2, 1, 0]                  # logical lane L on physical lane order[L]
+    pre = M.Link(4, fx.n, scrambled=True)
+    M.train(pre, order=order)
+    pre.idle_rows(4)
+    pre.log.dllp(Dllp("initfc1_p", hdr=32, data=1008))
+    pre.idle_rows(2)
+    pre.skp()
+    pre.idle_rows(2)
+    pre.simple_os("eios")
+    # 8.0 GT/s: logical lane L (scrambler seed L, Lane# L) leaves on
+    # physical lane 3 - L, where the receiver's lane layer put it.
+    lk = G3.G3Link(4)
+    lk.os("eieos")
+    lk.os("ts1", ec=0, preset=4)
+    lk.os("ts1", ec=0, preset=4, per_lane=lambda l: {"kind": "eieos"} if l == 1 else None)
+    lk.os("ts1", ec=0, preset=4)
+    lk.os("ts2")
+    lk.os("ts2")
+    lk.os("sds")
+    st = lk.stream
+    seq = Seq(20)
+    g3_dl_traffic(st, seq)
+    st.tlp(Tlp("MWr32", seq(), length_dw=12, rng_seed=271))
+    lk.data()
+    lk.os("skp", per_lane=lambda l: {"n_aa": 8} if l == 2 else None)
+    st.dllp(Dllp("updatefc_np", vc=0, hdr=4, data=40))
+    st.tlp(Tlp("MRd32", seq(), length_dw=1, rng_seed=272))
+    lk.data()
+    lk.os("eios")
+    # Logical lane 3 (physical lane 0) one edge late: offsets 0,0,0,2.
+    return G3Build(lk, G3.Plan(skew={3: 1}, dv_every=8), pre_ml=pre, order=order)
 
 
 def make(fx: Fixture) -> dict[str, str]:

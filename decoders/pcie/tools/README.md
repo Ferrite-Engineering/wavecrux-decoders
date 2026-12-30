@@ -11,7 +11,7 @@ or shares code with `../src/`.
 | `generate_fixtures.py` | The fixture catalogue. Writes `../fixtures/generated/`; `--check` regenerates into a temporary directory and fails on any difference (and on stale files, and on captured expected files that drift from the reference decoder); `--list` prints what each fixture proves. |
 | `pcie_fixture_lib.py` | The encoder: bit-serial CRC-16, LCRC-32 and scrambler; units to PIPE symbols; x1 lane packing (byte lane j = j-th symbol); the VCD writer; a model of the WaveCrux host; and the SPEC rules that turn the encoded units into expected transactions. Section 6 adds the serial line (SPEC §11): an 8b/10b encoder with running disparity, `SerialStream` (the line plan and its faults), the transmitter that lays bits out in time, a 1-bit VCD writer, and the serial expectations. |
 | `pcie_gen3_lib.py` | The 8.0 GT/s encoder (SPEC §13): the Gen3 scrambler per lane (bit-serial, checked against the characteristic recurrence and the protocol-notes §10 keys), the STP Frame CRC (division and XOR forms), ordered set and data blocks, the data stream with its framing tokens and planted faults, the PIPE 3.x layout (startblock, syncheader, datavalid, rate, skew, gaps), its VCD writer and the §13 expectations. |
-| `pcie_ref_decoder.py` | A small reference decoder in the decoding direction, written separately from the SPEC with different CRC implementations (reflected CRC-16, zlib). It makes the captured fixtures' expected files and cross-checks the generator. At 8.0 GT/s (x1) its LFSR runs from a precomputed byte transition and its Frame CRC is the XOR-set form. |
+| `pcie_ref_decoder.py` | A small reference decoder in the decoding direction, written separately from the SPEC with different CRC implementations (reflected CRC-16, zlib). It makes the captured fixtures' expected files and cross-checks the generator. At 8.0 GT/s (x1 to x16, the bound lanes in physical order) its LFSR runs from a precomputed byte transition and its Frame CRC is the XOR-set form. |
 | `capture_check.py` | `check()`: captured expected files equal the reference decoder's output. Run directly, it cross-checks the reference decoder against every generated fixture. |
 | `export_stimulus.py` | Writes `../stimulus/`: `$readmemh` receive stimulus for RTL testbenches, built by the same encoder, with a manifest per file. Each file is decoded back by the reference decoder before it is written; `--check` fails on drift; `--lanes 1/2/4` writes other bus widths. See [`../stimulus/README.md`](../stimulus/README.md). |
 | `make_captured.py` | Rebuilds `../fixtures/captured/` from a public openCologne-PCIE checkout ([PROVENANCE](../fixtures/captured/PROVENANCE.md)). |
@@ -253,7 +253,8 @@ gaps, common breaks and dead lanes. `Layout` puts each lane on its own bus
 and cuts it into §12.3 items from what was sent. `LaneModel` applies
 §12.4-§12.13; what it feeds the pipeline maps back to the transmitter's
 units, and the x1 engines apply with the §12.9 lists and §12.10 framing on
-top. The reference decoder is x1 only, so `capture_check.py` skips these.
+top. The reference decoder has no §12 lane layer, so `capture_check.py`
+skips these.
 
 ## 8.0 GT/s fixtures (SPEC §13)
 
@@ -267,7 +268,10 @@ are planted as stream units that carry the framing error they must cause
 (`bad_token`, `bad_sdp`, `bad_stp_crc`, `short_stp`, `edb_alone`,
 `tlp_bad_edb`, `eds_early`, `tlp_cut`) or as layout events (`gap`, `drop`,
 `garbage`, `short`). A fixture may start with an x1 8b/10b `Stream` and end
-with another, at Rate 0 around the 8.0 GT/s period.
+with another, at Rate 0 around the 8.0 GT/s period, or start with a
+multi-lane 8b/10b `pcie_multilane_lib.Link` whose trained link (its logical
+order, `G3Build.order`) the 8.0 GT/s lanes then follow (§13.7): logical lane
+L, with scrambler seed L, leaves on physical lane `order[L]`.
 
 `layout_lanes()` puts each lane's blocks on its own PIPE signals (startblock
 on a block's first edge, syncheader with it, a datavalid gap after every k
@@ -276,8 +280,11 @@ and `check_host()` asserts the host model reads back exactly that layout.
 `Expect3` applies §13 to what was laid out: block assembly per lane (§13.3),
 rounds and alignment (§13.7), the stream states (§13.8) over the units, the
 framing errors and runs; labels and fields come from the units' intents.
-The 8b/10b parts use the ordinary engines, and the auto-scrambling notice at
-the rate change spans the `Rate 8.0 GT/s` transaction (§13.2).
+Lanes are logical inside `Expect3`; lane numbers in labels and fields, and
+the §12.9 lists, are physical (§12.12). The 8b/10b parts use the ordinary
+engines (a multi-lane one `pcie_multilane_lib.expected`, which empties the
+lane layer at its end as §13.2 step 1 says), and the auto-scrambling notice
+at the rate change spans the `Rate 8.0 GT/s` transaction (§13.2).
 
 Scenarios: Gen1 training and Recovery to 8.0 GT/s through the equalization
 phases and back (`pipe_gen3_x1_training`), the DLL decoder with InitFC
@@ -287,9 +294,12 @@ starts in L0 and syncs from a SKP with rxvalid and X/Z breaks
 (`pipe_gen3_midstream_x1`), the auto-scrambling lock at the rate change
 (`pipe_gen3_auto_lock_x1`), x4 with per-lane signals and skew and a short SKP
 on one lane (`pipe_gen3_x4_skew`), x8 with a lane mismatch and a lost block
-(`pipe_gen3_x8_loss`), and x2 at 64 bits without coalescing
-(`pipe_gen3_x2_nocoalesce`). The reference decoder reads the x1 ones back
-(`capture_check.py`).
+(`pipe_gen3_x8_loss`), x2 at 64 bits without coalescing
+(`pipe_gen3_x2_nocoalesce`), and x4 trained reversed at 2.5 GT/s then
+carried into 8.0 GT/s, where the descramblers must seed by logical lane
+(`pipe_gen3_x4_reversed`). The reference decoder reads back the x1 ones and
+the multi-lane ones with `line_rate=gen3` (`capture_check.py`); it has no
+§12 lane layer, so it skips a multi-lane fixture with 8b/10b edges.
 
 ## SPEC readings the expectations depend on
 
