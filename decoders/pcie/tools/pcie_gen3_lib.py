@@ -240,6 +240,12 @@ class LaneTx:
             self.parity = 0
             self.prev_data = False
             return
+        if b.kind == "unknown" and p[0] == SKP_SYM:
+            # A SKP damaged on the wire: it was sent as a SKP, so it does
+            # not advance the scrambler (SPEC §13.4: a block whose symbol 0
+            # is 0xAA, also when it turns out unknown).
+            b.wire = list(p)
+            return
         keys = [self.lfsr.key() for _ in range(16)]
         if not self.scrambled:
             keys = [0] * 16
@@ -356,6 +362,17 @@ class Stream3:
         self._unit("tlp_lost", stp_token(length, t.seq) + body + L.lcrc_wire(seqb + body))
         self.bad(bytes([0xC0, second]), "edb", {"where": "malformed", "symbol": second, "span": 2,
                                                  "fields": [("symbol", h2(second))]})
+
+    def tlp_edb_cut(self, t: Tlp, edb_sent: int) -> None:
+        """A TLP with its LCRC inverted and the first `edb_sent` symbols of
+        its EDB; whatever follows cuts the EDB. SPEC §13.11: the TLP is
+        dropped without an error of its own."""
+        assert 0 < edb_sent < 4
+        body = t.bytes()
+        length = len(body) // 4 + 2
+        seqb = bytes([(t.seq >> 8) & 0x0F, t.seq & 0xFF])
+        lc = bytes(x ^ 0xFF for x in L.lcrc_wire(seqb + body))
+        self._unit("tlp_lost", stp_token(length, t.seq) + body + lc + EDB_TOKEN[:edb_sent])
 
     def eds_early(self) -> None:
         self.bad(EDS, "eds_position", {"span": 4, "fields": []})

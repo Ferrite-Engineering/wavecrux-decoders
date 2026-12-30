@@ -601,6 +601,72 @@ WCX_TEST(tlp_at_the_end_of_a_stream_is_not_nullified) {
     g3_close(&d);
 }
 
+WCX_TEST(tlp_cut_inside_its_edb_is_dropped) {
+    // SPEC §13.11: a TLP cut inside the EDB that follows it is dropped
+    // without an error of its own. The MRd32 (20 symbols from its STP) ends
+    // at symbol 29 of the second data block; 0xC0 0xC0 take symbols 30 and
+    // 31; then an ordered set block with no EDS cuts the EDB. The only
+    // error is the framing error, and no frame or truncation is reported.
+    g3_drv d;
+    WCX_REQUIRE(g3_open(&d, t, "ferrite.pcie_pipe_w8", &k_x1, OFF_GEN3));
+    g3_block(&d, 1, k_eieos, 16);
+    g3_block(&d, 1, k_sds, 16);
+    uint8_t s[32];
+    memset(s, 0, sizeof s);
+    memcpy(s + 10, k_traffic + 9, sizeof k_traffic - 9u);
+    s[30] = 0xC0;
+    s[31] = 0xC0;
+    g3_data(&d, s, sizeof s, false);
+    g3_block(&d, 1, k_eios, 16);
+    (void)abi_call(&d.def, d.h, NULL, &d.log);
+    WCX_CHECK(txlog_find(&d.log, "Packet truncated") == SIZE_MAX);
+    WCX_CHECK(txlog_find(&d.log, "TLP frame") == SIZE_MAX);
+    size_t errors = 0;
+    for (size_t k = 0; k < d.log.n; k++) {
+        if (d.log.items[k].is_error) {
+            WCX_CHECK_STR_EQ(d.log.items[k].label, "Framing error: ordered set block without EDS");
+            errors++;
+        }
+    }
+    WCX_CHECK_EQ_U64(errors, 1);
+    g3_close(&d);
+}
+
+WCX_TEST(skp_misfit_before_e1_is_unknown) {
+    // SPEC §13.3: a block starting 0xAA is complete at 16 symbols, as an
+    // unknown ordered set, when a symbol other than 0xAA or 0xE1 comes
+    // before 0xE1; a later 0xE1 does not make it a SKP. AA AA 12 E1 00 x12
+    // on an unsynchronised lane: one 16-symbol Unknown ordered set, no
+    // symbols left outside a block, and no LFSR taken from it (§13.4), so
+    // the TS1 that follows is still not decoded.
+    g3_drv d;
+    WCX_REQUIRE(g3_open(&d, t, "ferrite.pcie_pipe_w8", &k_x1, "{\"line_rate\":\"gen3\"}"));
+    uint8_t odd[16];
+    memset(odd, 0, sizeof odd);
+    odd[0] = 0xAA;
+    odd[1] = 0xAA;
+    odd[2] = 0x12;
+    odd[3] = 0xE1;
+    g3_block(&d, 1, odd, 16);
+    static const uint8_t ts1[16] = {0x1E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    g3_block(&d, 1, ts1, 16);
+    (void)abi_call(&d.def, d.h, NULL, &d.log);
+    WCX_CHECK(txlog_find(&d.log, "SKP") == SIZE_MAX);
+    WCX_CHECK(txlog_find(&d.log, "Symbols outside a block") == SIZE_MAX);
+    size_t unknown = 0;
+    for (size_t k = 0; k < d.log.n; k++) {
+        if (strcmp(d.log.items[k].label, "Unknown ordered set") == 0) {
+            WCX_CHECK(strstr(d.log.items[k].fields, "\"symbol\":\"0xAA\"") != NULL);
+            unknown++;
+        }
+    }
+    WCX_CHECK_EQ_U64(unknown, 1);
+    const size_t i = txlog_find(&d.log, "Not decoded (scrambler not synchronised)");
+    WCX_REQUIRE(i != SIZE_MAX);
+    WCX_CHECK(strstr(d.log.items[i].fields, "\"blocks\":1") != NULL);
+    g3_close(&d);
+}
+
 WCX_TEST(dll_x2_has_no_alignment_transactions) {
     static const g3_cfg x2 = {1, 2, false, true, true, false, false, false};
     g3_drv d;
@@ -709,6 +775,8 @@ int main(void) {
     WCX_RUN(&t, x2_faults_fts_and_pad);
     WCX_RUN(&t, ordered_set_checks);
     WCX_RUN(&t, tlp_at_the_end_of_a_stream_is_not_nullified);
+    WCX_RUN(&t, tlp_cut_inside_its_edb_is_dropped);
+    WCX_RUN(&t, skp_misfit_before_e1_is_unknown);
     WCX_RUN(&t, dll_x2_has_no_alignment_transactions);
     WCX_RUN(&t, configuration_errors);
     WCX_RUN(&t, rate_changes);

@@ -231,7 +231,7 @@ static const wcx_signal_spec k_signals_w64[SIG_COUNT] = PCIE_SIGNALS(8u);
     "SKP, FTS, EIOS, EIEOS and SDS ordered sets, logical idle, TLP and DLLP framing, framing " \
     "errors, lane alignment, symbol errors, rate changes and RxStatus\","                      \
     "\"category\":\"highSpeed\"," MANIFEST_SIGNALS(                                            \
-        width, kwidth) "\"parameters\":[" MANIFEST_PARAM_SCRAMBLING                            \
+        width, kwidth) "\"parameters\":[" MANIFEST_PARAM_SCRAMBLING_PIPE                       \
                        "," MANIFEST_PARAM_SAMPLE_POINT "," MANIFEST_PARAM_COALESCE             \
                        "," MANIFEST_PARAM_SHOW_IDLE "," MANIFEST_PARAM_MAX_SKEW                \
                        "," MANIFEST_PARAM_LANE_ORDER "," MANIFEST_PARAM_LINE_RATE "]}"
@@ -242,7 +242,7 @@ static const wcx_signal_spec k_signals_w64[SIG_COUNT] = PCIE_SIGNALS(8u);
     "-bit data per lane; 8.0 GT/s as 128b/130b blocks): DLLPs with CRC-16 checks, TLPs with " \
     "LCRC checks, header names and sequence tracking\","                                      \
     "\"category\":\"highSpeed\"," MANIFEST_SIGNALS(                                           \
-        width, kwidth) "\"parameters\":[" MANIFEST_PARAM_SCRAMBLING                           \
+        width, kwidth) "\"parameters\":[" MANIFEST_PARAM_SCRAMBLING_PIPE                      \
                        "," MANIFEST_PARAM_SAMPLE_POINT "," MANIFEST_PARAM_COALESCE_DLLP       \
                        "," MANIFEST_PARAM_MAX_SKEW "," MANIFEST_PARAM_LANE_ORDER              \
                        "," MANIFEST_PARAM_LINE_RATE "]}"

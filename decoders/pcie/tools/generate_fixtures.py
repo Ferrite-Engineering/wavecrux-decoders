@@ -3555,7 +3555,8 @@ def _(fx: G3Fixture) -> G3Build:
 
 @gen3("pipe_gen3_framing_x1_w8_1ns",
       "framing errors (token, SDP, STP frame CRC, STP length, EDB alone and malformed, EDS position, "
-      "ordered set without EDS with a TLP open, data after EDS, sync header), no-stream runs, rejoin "
+      "ordered set without EDS with a TLP open and with an EDB cut, data after EDS, sync header), "
+      "no-stream runs, rejoin "
       "at SKP, unknown OS, block cut short, symbols outside a block",
       "pipe", 1, 1, Clocking((1, "ns"), period=8),
       names=G3.Names3(rate=False), params={"line_rate": "gen3", "scrambling": "on", "show_idle": True})
@@ -3590,6 +3591,12 @@ def _(fx: G3Fixture) -> G3Build:
     st.eds_early()
     lk.data()
     lk.os("skp")
+    st.idl(10)
+    # A nullified TLP whose EDB is cut after two symbols by the end of the
+    # block: the OS without EDS drops it with no error of its own (§13.11).
+    st.tlp_edb_cut(Tlp("MRd32", 0x5A5, length_dw=1, rng_seed=224), 2)
+    lk.data(eds=False)
+    lk.os("skp")
     st.idl(6)
     st.tlp_cut(Tlp("MRd32", seq(), length_dw=1, rng_seed=222), 10)   # ends the block: the OS cuts it
     lk.data(eds=False)
@@ -3611,7 +3618,8 @@ def _(fx: G3Fixture) -> G3Build:
 
 
 @gen3("pipe_gen3_midstream_x1_w16_10ps",
-      "a trace that starts in L0 at 8.0 GT/s: not decoded until a SKP syncs the scrambler, join after it, "
+      "a trace that starts in L0 at 8.0 GT/s: not decoded until a SKP syncs the scrambler (a SKP damaged "
+      "before its 0xE1 does not), join after it, "
       "auto locks off at the first edge, a TLP cut by rxvalid and one dropped by X/Z, coalesced EIEOS",
       "pipe", 2, 1, Clocking((10, "ps"), period=200),
       names=G3.Names3(rxvalid=True))
@@ -3623,6 +3631,9 @@ def _(fx: G3Fixture) -> G3Build:
     st.idl(7)
     st.tlp(Tlp("MWr32", seq(), length_dw=4, rng_seed=231))
     lk.data()
+    # A SKP damaged before its 0xE1 (§13.3): an unknown ordered set of 16
+    # symbols; its later 0xE1 and "LFSR" do not sync the descrambler (§13.4).
+    lk.os("unknown", symbols=[0xAA, 0xAA, 0x12, 0xE1, 0x61, 0x00, 0x00] + [0] * 9)
     lk.os("skp")                          # syncs the descrambler, then join
     st.dllp(Dllp("ack", seq=299))
     st.tlp(Tlp("MRd32", seq(), length_dw=1, rng_seed=232))

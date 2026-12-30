@@ -63,6 +63,7 @@ typedef struct pcie_g3_block {
     uint8_t n;    // symbols held
     uint8_t want; // symbols that complete it (16, or a SKP block's length)
     bool skp_e1;  // a SKP block's 0xE1 has come
+    bool misfit;  // a SKP block met a symbol other than 0xAA or 0xE1 before 0xE1
     uint8_t sym[PCIE_G3_BLOCK_MAX];
     uint64_t index; // §13.3
     uint64_t start_fs[PCIE_G3_BLOCK_MAX];

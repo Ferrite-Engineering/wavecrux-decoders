@@ -1216,7 +1216,8 @@ block until it is complete:
   is a **SKP block**: complete with the third symbol after its first 0xE1,
   or at 21 symbols if symbols 0 to 20 are all 0xAA (then an `unknown` one),
   or at 16 symbols if a symbol other than 0xAA or 0xE1 comes first (with
-  that symbol when it comes after the 16th; then an `unknown` one, §13.5);
+  that symbol when it comes after the 16th; then an `unknown` one, §13.5,
+  and a 0xE1 after that symbol is only data);
 - every other block is complete at 16 symbols.
 
 Symbols that come while no block is open are not decoded. From the lane's
@@ -1423,8 +1424,9 @@ a TLP body always passes the §8.2 length rule.
 
 A framing error ends the data stream: a TLP waiting to know whether an EDB
 follows is reported first, as not nullified; state `none`; an open packet is
-`Packet truncated by framing error` (fields and span as in §13.11), the rest
-of the round is not read. One transaction, `is_error`, `type: "framing_error"`:
+`Packet truncated by framing error` (fields and span as in §13.11; a TLP cut
+inside the EDB that follows it is dropped without an error of its own, as
+there), the rest of the round is not read. One transaction, `is_error`, `type: "framing_error"`:
 
 | `reason` | Label | Fields after `reason` | Spans |
 |---|---|---|---|

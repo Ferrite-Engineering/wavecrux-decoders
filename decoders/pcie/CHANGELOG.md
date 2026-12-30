@@ -29,8 +29,11 @@ All notable changes to the PCIe decoders (`wcx_pcie`). The format is
   `lane_mismatch` on a multi-lane link, which keeps the logical lane order
   it trained with at 2.5 GT/s (a reversed link descrambles each lane with
   its logical lane's seed); `not_decoded` runs, `block_short`
-  and `no_block`. The serial line decoders stay 8b/10b; 16.0 GT/s is not
-  decoded. Needed first by the Pro 8.0 GT/s link analysis.
+  and `no_block`. The `scrambling` parameter applies at 8.0 GT/s too
+  (Detect and On descramble with the Gen3 per-lane LFSR, Off reads the
+  blocks as plain), and its description says so. The serial line decoders
+  stay 8b/10b; 16.0 GT/s is not decoded. Needed first by the Pro 8.0 GT/s
+  link analysis.
 - The shared plumbing accepts up to 160 signals per decoder (was 128): a
   x16 PIPE binding with its 8.0 GT/s signals declares 130.
 

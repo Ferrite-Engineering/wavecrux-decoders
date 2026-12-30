@@ -1367,7 +1367,7 @@ class G3Lane:
         self.seed = G3_SEEDS[logical % 8]
         self.lfsr = self.seed
         self.synced = ref.scr_off
-        self.cur = None             # [sh, syms, times, want, e1, index]
+        self.cur = None             # [sh, syms, times, want, e1, index, misfit]
         self.started = False
         self.nb = None              # [count, start, end]
         self.q: list = []           # complete blocks, oldest first
@@ -1403,7 +1403,7 @@ class G3Lane:
                                  f"Block cut short ({c} symbols){self.suffix()}", True,
                                  [("type", "block_short"), ("symbols", c)] + self.lane_field() +
                                  [("error", "A new block started before the previous one had all its symbols.")]))
-            self.cur = [sh, [], [], 16, False, k * n]
+            self.cur = [sh, [], [], 16, False, k * n, False]
             self.started = True
         for j in range(n):
             st = tfs + (j * p) // n
@@ -1422,10 +1422,13 @@ class G3Lane:
             if c[0] == 1 and c[1][0] == 0xAA:
                 if m == 1:
                     c[3] = 21
-                elif not c[4] and b == 0xE1:
+                elif c[4] or c[6]:
+                    pass                # §13.3: complete as decided; a 0xE1 after a misfit is no SKP
+                elif b == 0xE1:
                     c[4] = True
                     c[3] = m + 3
-                elif not c[4] and b != 0xAA:
+                elif b != 0xAA:
+                    c[6] = True
                     c[3] = max(16, m)
             if m >= c[3]:
                 self.cur = None
@@ -1434,7 +1437,7 @@ class G3Lane:
                     self.ref.rounds(0, True)     # x1: every block is its own round, at once
 
     def descramble(self, c: list) -> dict:
-        sh, syms, times, _, e1, index = c
+        sh, syms, times, _, e1, index, _ = c
         was_synced = self.synced
         p = list(syms)
         if sh != 1:

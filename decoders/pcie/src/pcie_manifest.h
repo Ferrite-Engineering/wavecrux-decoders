@@ -17,6 +17,18 @@
     "\"enum_values\":[\"auto\",\"on\",\"off\"],"                                                \
     "\"enum_labels\":{\"auto\":\"Detect\",\"on\":\"On (descramble)\",\"off\":\"Off\"}}"
 
+// The PIPE and DLL decoders also read 8.0 GT/s, where auto and on descramble
+// with the Gen3 per-lane LFSR and off reads the blocks as plain (SPEC §13.4).
+#define MANIFEST_PARAM_SCRAMBLING_PIPE                                                          \
+    "{\"name\":\"scrambling\",\"kind\":\"enum\",\"default\":\"auto\","                          \
+    "\"display_name\":\"Scrambling\","                                                          \
+    "\"description\":\"Detect: run descrambled and plain decoding side by side until a packet " \
+    "with a correct CRC settles it. On: descramble (Gen1/Gen2 LFSR, reset by COM). Off: the "   \
+    "symbols are already plain, as in RTL simulation. At 8.0 GT/s, Detect and On descramble "   \
+    "with the Gen3 per-lane LFSR; Off reads the blocks as plain\","                             \
+    "\"enum_values\":[\"auto\",\"on\",\"off\"],"                                                \
+    "\"enum_labels\":{\"auto\":\"Detect\",\"on\":\"On (descramble)\",\"off\":\"Off\"}}"
+
 #define MANIFEST_PARAM_COALESCE                                                              \
     "{\"name\":\"coalesce\",\"kind\":\"bool\",\"default\":true,"                             \
     "\"display_name\":\"Coalesce repeated ordered sets\","                                   \

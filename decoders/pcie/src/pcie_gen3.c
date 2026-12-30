@@ -311,10 +311,12 @@ static pcie_trunc_by trunc_by(pcie_break_reason why) {
 
 // The stream stops reading: a TLP waiting for its EDB answer is reported as
 // not nullified; an open packet is truncated (`by`), or dropped when `drop`.
+// A TLP cut inside the EDB that follows it is dropped without an error of
+// its own (§13.11).
 static void close_tokens(pcie_gen3 *g, bool drop, pcie_trunc_by by) {
     if (g->tok == G3T_PEEK) {
         emit_packet(g, false, g->pkt_end_fs);
-    } else if (g->pkt_open && !drop) {
+    } else if (g->pkt_open && !drop && g->tok != G3T_EDB) {
         pcie_event ev;
         memset(&ev, 0, sizeof ev);
         ev.kind = PCIE_EV_TRUNCATED;
@@ -1026,14 +1028,16 @@ static void block_symbol(pcie_gen3 *g, pcie_g3_lane *ln, uint8_t byte, uint64_t 
     if (b->sh == SH_OS && b->sym[0] == G3_SKP) {
         if (b->n == 1u) {
             b->want = SKP_MAX_RUN + 1u; // 21 SKP symbols and no 0xE1: an unknown block
-        } else if (b->skp_e1) {
-            // complete with the third symbol after 0xE1
+        } else if (b->skp_e1 || b->misfit) {
+            // complete with the third symbol after 0xE1, or at 16 symbols
+            // after a misfit: a later 0xE1 no longer makes it a SKP (§13.3)
         } else if (byte == G3_SKP_END) {
             b->skp_e1 = true;
             b->want = (uint8_t)(b->n + 3u);
         } else if (byte != G3_SKP) {
             // Not a SKP after all: an unknown block of 16 symbols (or of this
             // many, when the misfit comes later).
+            b->misfit = true;
             b->want = b->n > PCIE_G3_BLOCK ? b->n : (uint8_t)PCIE_G3_BLOCK;
         }
     }
