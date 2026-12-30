@@ -139,6 +139,7 @@ WCX_TEST(manifests_declare_the_gen3_signals) {
             WCX_CHECK(m.signals[s].optional);
             WCX_CHECK_EQ_U64(m.signals[s].bit_width, width);
         }
+        wcx_manifest_free(&m);
     }
 }
 
