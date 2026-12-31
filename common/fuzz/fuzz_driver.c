@@ -534,14 +534,14 @@ static void seed_varint(wcx_fuzz_seed *s, uint64_t v) {
 
 void wcx_fuzz_seed_record(wcx_fuzz_seed *s, uint64_t dt_fs, uint64_t duration_fs, uint8_t port,
                           bool is_error, const WcValue *values, size_t count) {
-    const uint8_t flags = is_error ? (uint8_t)WCX_FUZZ_REC_ERROR : 0u;
+    const uint8_t flags = (uint8_t)(is_error ? WCX_FUZZ_REC_ERROR : 0u);
     seed_put(s, &flags, 1);
     seed_varint(s, dt_fs);
     seed_varint(s, duration_fs);
     seed_put(s, &port, 1);
     for (size_t i = 0; i < count && values != NULL; i++) {
         const WcValue *v = &values[i];
-        const uint8_t sel = v->kind == WC_VALUE_ABSENT ? 0u : 1u;
+        const uint8_t sel = (uint8_t)(v->kind == WC_VALUE_ABSENT ? 0u : 1u);
         seed_put(s, &sel, 1);
         if (v->kind == WC_VALUE_U64 || v->kind == WC_VALUE_I64 || v->kind == WC_VALUE_BOOL) {
             seed_varint(s, v->u64);
