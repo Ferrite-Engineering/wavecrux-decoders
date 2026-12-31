@@ -3915,6 +3915,85 @@ def make_two_dirs(fx: TwoDirFixture) -> dict[str, str]:
     return files
 
 
+def g3_link_side(dsp: bool) -> G3Build:
+    """One transmitter of a two-sided x1 link (the Downstream Port when `dsp`,
+    else the Upstream Port), both laid out block for block alike so the two
+    traces share one time base: InitFC and a Recovery with speed_change at
+    2.5 GT/s (Data Rate Identifier 0x8E), Recovery.Speed into 8.0 GT/s,
+    equalization (the Downstream Port in Phases 1 to 3, the Upstream Port in
+    Phase 0 then 1 to 3, by the TS1 EC field; protocol-notes §10.8), TS2, SDS,
+    a TLP from the Downstream Port and the Upstream Port's Ack, SKPs, then a
+    Recovery that asks for a change down (0x86: 2.5 and 5.0 GT/s and
+    speed_change) and Recovery.RcvrLock back at 2.5 GT/s. The Downstream
+    Port's first Link-numbered TS1 comes two symbols before the Upstream
+    Port's, so it proposed the Link number."""
+    pre = Stream(2, scrambled=True)
+    pre.skp()                    # a COM first: the descrambler locks on it (SPEC §5.2)
+    pre.idle(4 if dsp else 6)
+    for d in (Dllp("initfc1_p", vc=0, hdr=32, data=1008), Dllp("initfc1_np", vc=0, hdr=32, data=1),
+              Dllp("initfc1_cpl", vc=0, hdr=0, data=0), Dllp("initfc2_p", vc=0, hdr=32, data=1008),
+              Dllp("initfc2_np", vc=0, hdr=32, data=1), Dllp("initfc2_cpl", vc=0, hdr=0, data=0)):
+        pre.dllp(d)
+    pre.idle(8)
+    pre.ts("ts1", link=0, lane=0, n_fts=128, rate=0x8E, count=4)
+    pre.ts("ts2", link=0, lane=0, n_fts=128, rate=0x8E, count=4)
+    pre.idle(16 if dsp else 14)
+    pre.eios()
+    lk = G3.G3Link(1)
+    lk.os("eieos")
+    if dsp:
+        for _ in range(4):
+            lk.os("ts1", ec=1, preset=7, c7=24, c8=8)        # Phase 1: FS 24, LF 8
+    else:
+        for _ in range(3):
+            lk.os("ts1", ec=0, preset=4)                     # Phase 0
+        lk.os("ts1", ec=1, preset=7, c7=24, c8=8)
+    for _ in range(2):
+        lk.os("ts1", ec=2, preset=5, use_preset=True)       # Phase 2
+    for _ in range(2):
+        lk.os("ts1", ec=3, c7=3, c8=17, post=4)             # Phase 3
+    for _ in range(2):
+        lk.os("ts1", ec=0, preset=4)                         # Recovery.RcvrLock
+    for _ in range(4):
+        lk.os("ts2")
+    lk.os("sds")
+    st = lk.stream
+    if dsp:
+        st.idl(4)
+        st.tlp(Tlp("MWr32", 0, length_dw=1, rng_seed=301))
+        st.idl(16)
+    else:
+        st.idl(36)
+        st.dllp(Dllp("ack", seq=0))
+    lk.data()                                                # 3 data blocks each
+    lk.os("skp")
+    if dsp:
+        st.idl(10)
+        st.dllp(Dllp("updatefc_np", vc=0, hdr=32, data=1))
+    else:
+        st.idl(18)
+    lk.data()                                                # 2 data blocks each
+    lk.os("skp")
+    for _ in range(2):
+        lk.os("ts1", ec=0, preset=4, rate=0x86)
+    for _ in range(2):
+        lk.os("ts2", rate=0x86)
+    lk.os("eios")
+    post = Stream(2, scrambled=True)
+    post.ts("ts1", link=0, lane=0, n_fts=128, rate=0x06, count=2)
+    return G3Build(lk, G3.Plan(dv_every=8), pre=pre, post=post)
+
+
+for _side in ("dsp", "usp"):
+    for _kind in ("pipe", "dll"):
+        gen3(f"{_kind}_gen3_link_x1_{_side}_w16_1ps",
+             f"Two-sided x1 link, the {'Downstream' if _side == 'dsp' else 'Upstream'} Port's line ({_kind} "
+             "decoder): 2.5 GT/s InitFC and Recovery, Recovery.Speed into 8.0 GT/s, equalization phases, a TLP "
+             "and its Ack, SKPs, a speed change back to 2.5 GT/s (the PCIe link analysis's 8.0 GT/s inputs)",
+             _kind, 2, 1, Clocking((1, "ps"), period=2000),
+             params={"scrambling": "on"})(lambda fx, _d=(_side == "dsp"): g3_link_side(_d))
+
+
 def make(fx: Fixture) -> dict[str, str]:
     if isinstance(fx, G3Fixture):
         return make_gen3(fx)
