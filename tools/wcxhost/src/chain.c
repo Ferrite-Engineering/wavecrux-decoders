@@ -627,9 +627,9 @@ bool wcxh_chain_run(const wcxh_chain_opts *o, wcxh_chain_out *out, wcx_error *er
     bool ok = read_chain(&c, o->chain_path, err);
     // The VCD: --vcd, else the chain file's "vcd" (relative to the file).
     wcxh_chain_opts opts = *o;
-    char vcd_rel[PATH_CAP] = {0};
     char vcd[PATH_CAP] = {0};
     if (ok && opts.vcd_path == NULL) {
+        char vcd_rel[PATH_CAP] = {0};
         ok = string_member(&c.doc, 0, "vcd", vcd_rel, sizeof vcd_rel, false, o->chain_path, err);
         if (ok && vcd_rel[0] == '\0') {
             wcx_error_set(err, "%s names no \"vcd\"; give one with --vcd", o->chain_path);
