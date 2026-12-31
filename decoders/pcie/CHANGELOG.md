@@ -17,7 +17,11 @@ All notable changes to the PCIe decoders (`wcx_pcie`). The format is
   the TLPs of a PIPE or serial-line capture. Records are made only when the
   host requests the output; otherwise nothing changes, and an older WaveCrux
   ignores the declaration (`min_wavecrux` stays 1.0.1). Expected records for
-  43 fixtures come from the reference decoder (`tools/generate_records.py`).
+  45 fixture views come from the reference decoder
+  (`tools/generate_records.py`), among them both directions of a new
+  two-direction link fixture (`dll_link_two_dirs_w16_10ps`); chain tests run
+  the decoders into a test TLP reader through `wcxhost --chain`
+  (`fixtures/chains/`).
 - 8.0 GT/s (Gen3, 128b/130b) in the PIPE and Data Link Layer decoders
   (`SPEC.md` §13), x1 to x16, version 0.4.0. New optional signals `rate`,
   `startblock`, `syncheader` and `datavalid` (and lane l's own

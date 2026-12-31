@@ -3797,9 +3797,129 @@ def _(fx: G3Fixture) -> G3Build:
     return G3Build(lk, G3.Plan(skew={3: 1}, dv_every=8), pre_ml=pre, order=order)
 
 
+# ── both directions of one link in one VCD (SPEC §14) ───────────────────────
+#
+# A TLP reader binds a link's two Data Link Layer decoders, one per direction
+# (`tlp` and `peer`), from one waveform. The fixture is two transmitters on one
+# pclk: <stem>.bindings.json binds the TX direction (TxData/TxDataK), and
+# <stem>.rx.bindings.json the RX direction (RxData/RxDataK), each with its own
+# .expected.json computed from its own units, as for every DLL fixture.
+
+@dataclass
+class TwoDirFixture:
+    name: str
+    proves: str
+    decoder: str
+    lanes: int
+    build: object       # fn(tx: Stream, rx: Stream)
+    clk: Clocking
+    params: dict = field(default_factory=dict)
+
+
+TWO_DIR_SIDES = (("", VcdNames(scope=("tb",), data="TxData", datak="TxDataK")),
+                 ("rx", VcdNames(scope=("tb",), data="RxData", datak="RxDataK")))
+
+
+def two_dirs(name: str, proves: str, lanes: int, clk: Clocking, params: dict | None = None):
+    def wrap(fn):
+        FIXTURES.append(TwoDirFixture(name, proves, f"ferrite.pcie_dll_w{8 * lanes}", lanes, fn, clk,
+                                      params or {}))
+        return fn
+    return wrap
+
+
+# TX sends requests and RX answers. The first TLP of each direction starts and
+# ends at the same time (a reader's two inputs tie: the lower input goes
+# first); then a nullified TLP, a replay and a CplD whose LCRC is wrong.
+@two_dirs("dll_link_two_dirs_w16_10ps",
+          "a link's TX and RX in one VCD; tied first TLPs, nullified, replay and LCRC-error records",
+          2, Clocking((10, "ps"), period=800), params={"scrambling": "off"})
+def _(tx: Stream, rx: Stream) -> None:
+    for st in (tx, rx):
+        st.skp()
+    tx.tlp(Tlp("MRd32", 0, length_dw=1, rng_seed=401))
+    rx.tlp(Tlp("MRd32", 0, length_dw=1, rng_seed=501))          # same length: tied with TX's
+    tx.tlp(Tlp("MWr32", 1, length_dw=2, rng_seed=402))
+    rx.dllp(Dllp("ack", seq=0))
+    rx.tlp(Tlp("CplD", 1, length_dw=1, rng_seed=502))
+    tx.tlp(Tlp("MRd64", 2, length_dw=4, rng_seed=403))
+    tx.dllp(Dllp("ack", seq=1))
+    rx.tlp(Tlp("CplD", 2, length_dw=4, rng_seed=503), lcrc="bad")  # TX drops it
+    tx.tlp(Tlp("MWr32", 3, rng_seed=404), lcrc="invert", end=EDB)   # nullified
+    tx.tlp(Tlp("MWr32", 3, rng_seed=405))
+    rx.dllp(Dllp("nak", seq=1))
+    rx.tlp(Tlp("CplD", 2, length_dw=4, rng_seed=503))               # resent after the Nak
+    tx.tlp(Tlp("MWr32", 3, rng_seed=405))                           # replay of seq 3
+    rx.dllp(Dllp("ack", seq=3))
+    tx.dllp(Dllp("ack", seq=2))
+
+
+def merge_two_dirs(fx: TwoDirFixture, traces: list) -> str:
+    """One VCD from the two sides' traces: pclk once, then each side's data
+    and datak, written from the traces' own change lists."""
+    sigs = [("pclk", traces[0], "pclk", 1)]
+    for (_, names), tr in zip(TWO_DIR_SIDES, traces):
+        sigs.append((names.data, tr, "data", 8 * fx.lanes))
+        sigs.append((names.datak, tr, "datak", fx.lanes))
+    ids = {nm: chr(33 + i) for i, (nm, _, _, _) in enumerate(sigs)}
+    events: dict[int, list[str]] = {}
+    for nm, tr, logical, w in sigs:
+        for t, v in tr.changes[logical]:
+            events.setdefault(t, []).append(f"{v}{ids[nm]}\n" if w == 1 else f"b{v} {ids[nm]}\n")
+    out = ["$version wavecrux-decoders decoders/pcie/tools/generate_fixtures.py $end\n",
+           f"$timescale {fx.clk.timescale[0]}{fx.clk.timescale[1]} $end\n", "$scope module tb $end\n"]
+    for nm, _, logical, w in sigs:
+        rng = f" [{w - 1}:0]" if w > 1 else ""
+        out.append(f"$var {'wire' if logical == 'pclk' else 'reg'} {w} {ids[nm]} {nm}{rng} $end\n")
+    out += ["$upscope $end\n", "$enddefinitions $end\n"]
+    for t in sorted(events):
+        out.append(f"#{t}\n")
+        if t == 0:
+            out += ["$dumpvars\n"] + events[t] + ["$end\n"]
+        else:
+            out += events[t]
+    out.append(f"#{traces[0].end_time}\n")
+    return "".join(out)
+
+
+def make_two_dirs(fx: TwoDirFixture) -> dict[str, str]:
+    sides = [Stream(fx.lanes), Stream(fx.lanes)]
+    fx.build(*sides)
+    total = max(st.pos() for st in sides)
+    for st in sides:
+        if st.pos() < total:
+            st.idle(total - st.pos())   # equal lengths: one clock for both
+        st.pad_idle()
+        st.finish()
+    edges = [L.build_edges(st) for st in sides]
+    assert len(edges[0]) == len(edges[1]), (fx.name, len(edges[0]), len(edges[1]))
+    traces = [L.write_vcd(e, fx.lanes, fx.clk, names) for e, (_, names) in zip(edges, TWO_DIR_SIDES)]
+    assert traces[0].changes["pclk"] == traces[1].changes["pclk"], fx.name
+    assert traces[0].end_time == traces[1].end_time, fx.name
+    fpt = L.fs_per_tick(*fx.clk.timescale)
+    files = {f"{fx.name}.vcd": merge_two_dirs(fx, traces)}
+    bound = ["pclk", "data", "datak"]
+    for (suffix, _), st, es, tr in zip(TWO_DIR_SIDES, sides, edges, traces):
+        # The host model must see exactly the words this side's encoder laid out.
+        seen = L.host_edges(tr, bound, fx.clk.sample_point)
+        assert len(seen) == len(es), (fx.name, suffix, len(seen), len(es))
+        for k, (t, vals) in enumerate(seen):
+            assert t == es[k].t, (fx.name, suffix, k)
+            assert vals["data"] == L._bits(es[k].data, 8 * fx.lanes), (fx.name, suffix, k)
+            assert vals["datak"] == L._bits(es[k].datak, fx.lanes), (fx.name, suffix, k)
+        stem = fx.name + (f".{suffix}" if suffix else "")
+        txs = L.expected(st, es, fx.decoder, fx.params, rxstatus_bound=False)
+        files[f"{stem}.bindings.json"] = L.bindings_json(fx.decoder, {s: tr.paths[s] for s in bound},
+                                                         fx.params)
+        files[f"{stem}.expected.json"] = L.canonical(txs, fpt)
+    return files
+
+
 def make(fx: Fixture) -> dict[str, str]:
     if isinstance(fx, G3Fixture):
         return make_gen3(fx)
+    if isinstance(fx, TwoDirFixture):
+        return make_two_dirs(fx)
     return make_8b10b(fx)
 
 

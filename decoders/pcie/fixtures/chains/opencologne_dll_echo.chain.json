@@ -1,0 +1,27 @@
+{
+  "vcd": "../captured/opencologne_dll_tb_w64_100fs.vcd",
+  "decoders": [
+    {
+      "id": "dll",
+      "plugin": "@wcx_pcie@",
+      "decoder": "ferrite.pcie_dll_w64",
+      "signal_bindings": {
+        "pclk": "tb_dll_logic.phy_clk",
+        "data": "tb_dll_logic.phy_tx_data",
+        "datak": "tb_dll_logic.phy_tx_data_k"
+      }
+    },
+    {
+      "id": "echo",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.pcie_tlp_echo",
+      "inputs": {
+        "tlp": {
+          "from": "dll",
+          "output": "tlp"
+        }
+      }
+    }
+  ],
+  "print": "echo"
+}

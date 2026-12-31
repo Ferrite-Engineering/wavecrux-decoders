@@ -1,0 +1,47 @@
+{
+  "vcd": "../generated/dll_link_two_dirs_w16_10ps.vcd",
+  "decoders": [
+    {
+      "id": "tx",
+      "plugin": "@wcx_pcie@",
+      "decoder": "ferrite.pcie_dll_w16",
+      "signal_bindings": {
+        "pclk": "tb.pclk",
+        "data": "tb.TxData",
+        "datak": "tb.TxDataK"
+      },
+      "parameters": {
+        "scrambling": "off"
+      }
+    },
+    {
+      "id": "rx",
+      "plugin": "@wcx_pcie@",
+      "decoder": "ferrite.pcie_dll_w16",
+      "signal_bindings": {
+        "pclk": "tb.pclk",
+        "data": "tb.RxData",
+        "datak": "tb.RxDataK"
+      },
+      "parameters": {
+        "scrambling": "off"
+      }
+    },
+    {
+      "id": "echo",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.pcie_tlp_echo",
+      "inputs": {
+        "tlp": {
+          "from": "tx",
+          "output": "tlp"
+        },
+        "peer": {
+          "from": "rx",
+          "output": "tlp"
+        }
+      }
+    }
+  ],
+  "print": "echo"
+}

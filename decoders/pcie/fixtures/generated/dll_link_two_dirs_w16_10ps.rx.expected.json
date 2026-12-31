@@ -1,0 +1,9 @@
+[
+{"startTime":2400,"endTime":10400,"label":"TLP seq=0 MRd32 len=1","isError":false,"fields":{"type":"tlp","seq":"0","tlp":"MRd32","length_dw":"1","tc":"0","td":"false","ep":"false","bytes":"12","lcrc":"0xC40EF1C6","replay":"false"}},
+{"startTime":10400,"endTime":13600,"label":"Ack seq=0","isError":false,"fields":{"type":"ack","short_label":"Ack 0","seq":"0","crc":"0xB362"}},
+{"startTime":13600,"endTime":23200,"label":"TLP seq=1 CplD len=1","isError":false,"fields":{"type":"tlp","seq":"1","tlp":"CplD","length_dw":"1","tc":"0","td":"false","ep":"false","bytes":"16","lcrc":"0x5CE14299","replay":"false"}},
+{"startTime":23200,"endTime":37600,"label":"TLP seq=2 CplD len=4 LCRC mismatch","isError":true,"fields":{"type":"tlp","seq":"2","tlp":"CplD","length_dw":"4","tc":"0","td":"false","ep":"false","bytes":"28","lcrc":"0xFF3F2837","replay":"false","expected_lcrc":"0xFE3F2837","error":"TLP LCRC does not match its contents."}},
+{"startTime":37600,"endTime":40800,"label":"Nak seq=1","isError":false,"fields":{"type":"nak","short_label":"Nak 1","seq":"1","crc":"0xF91E"}},
+{"startTime":40800,"endTime":55200,"label":"TLP seq=2 CplD len=4","isError":false,"fields":{"type":"tlp","seq":"2","tlp":"CplD","length_dw":"4","tc":"0","td":"false","ep":"false","bytes":"28","lcrc":"0xFE3F2837","replay":"false"}},
+{"startTime":55200,"endTime":58400,"label":"Ack seq=3","isError":false,"fields":{"type":"ack","short_label":"Ack 3","seq":"3","crc":"0x504E"}}
+]

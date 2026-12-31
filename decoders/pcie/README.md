@@ -284,7 +284,9 @@ The stream is documented in
 [`docs/streams/pcie.tlp.md`](../../docs/streams/pcie.tlp.md) and specified in
 SPEC.md §14. Records are made only when a reader is bound; an older WaveCrux
 sees the decoders exactly as before. To look at the records from the command
-line, add `--records tlp` to the `wcxhost` command below.
+line, add `--records tlp` to the `wcxhost` command below; to run your TLP
+decoder on them, as WaveCrux does, use `wcxhost --chain` (`tools/README.md`
+in the archive).
 
 ## Checking a decode without WaveCrux
 
@@ -328,5 +330,6 @@ both front ends, the serial line front end, scrambling detection, the
 plugin's ABI behaviour, `pcie.tlp` records and multi-lane links),
 `tests/vcd/` hand-derived smoke fixtures, `fixtures/` the independently
 generated golden fixtures (with `*.records.json`, the expected records, from
-`tools/generate_records.py`), and `fuzz/` the libFuzzer target and its seed
-corpus.
+`tools/generate_records.py`, and `fixtures/chains/`, the decoders feeding a
+test TLP reader through `wcxhost --chain`), and `fuzz/` the libFuzzer target
+and its seed corpus.

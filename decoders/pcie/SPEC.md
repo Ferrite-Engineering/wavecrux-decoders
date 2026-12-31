@@ -1573,4 +1573,13 @@ Data Link Layer fixture whose transactions the reference decoder
 (`tools/pcie_ref_decoder.py`) reproduces exactly, from that same decode; the
 golden tests `pcie.records.<kind>.<stem>` compare `wcxhost --records tlp`
 with each file, and `pcie.records.reproducible` fails when a file would
-change.
+change. A fixture read two ways (`dll_link_two_dirs_w16_10ps`: the TX
+direction in `<stem>.bindings.json`, the RX direction in
+`<stem>.rx.bindings.json`) gets `<stem>.rx.records.json` the same way.
+
+The same script writes `fixtures/chains/`: chain files in which the DLL
+decoders, bound as those fixtures bind them, feed a TLP reader (the stream
+test plugin's `test.pcie_tlp_echo`, `tlp` and `peer` inputs), and the
+reader's expected transactions, derived from the records files, the reader's
+documented behaviour and the host order; `pcie.chain.<name>` runs each with
+`wcxhost --chain`.

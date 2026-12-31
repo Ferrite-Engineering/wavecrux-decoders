@@ -1,0 +1,10 @@
+[
+{"startTime":2400,"endTime":10400,"label":"TLP seq=0 MRd32 len=1","isError":false,"fields":{"type":"tlp","seq":"0","tlp":"MRd32","length_dw":"1","tc":"0","td":"false","ep":"false","bytes":"12","lcrc":"0xDAE5B6F4","replay":"false"}},
+{"startTime":10400,"endTime":21600,"label":"TLP seq=1 MWr32 len=2","isError":false,"fields":{"type":"tlp","seq":"1","tlp":"MWr32","length_dw":"2","tc":"0","td":"false","ep":"false","bytes":"20","lcrc":"0x82424A88","replay":"false"}},
+{"startTime":21600,"endTime":31200,"label":"TLP seq=2 MRd64 len=4","isError":false,"fields":{"type":"tlp","seq":"2","tlp":"MRd64","length_dw":"4","tc":"0","td":"false","ep":"false","bytes":"16","lcrc":"0xE9BAAF15","replay":"false"}},
+{"startTime":31200,"endTime":34400,"label":"Ack seq=1","isError":false,"fields":{"type":"ack","short_label":"Ack 1","seq":"1","crc":"0x1279"}},
+{"startTime":34400,"endTime":44000,"label":"Nullified TLP seq=3 MWr32","isError":false,"fields":{"type":"tlp_nullified","seq":"3","tlp":"MWr32","length_dw":"1","tc":"0","td":"false","ep":"false","bytes":"16","lcrc":"0x08B00CA4"}},
+{"startTime":44000,"endTime":53600,"label":"TLP seq=3 MWr32 len=1","isError":false,"fields":{"type":"tlp","seq":"3","tlp":"MWr32","length_dw":"1","tc":"0","td":"false","ep":"false","bytes":"16","lcrc":"0xADEAB8AD","replay":"false"}},
+{"startTime":53600,"endTime":63200,"label":"TLP seq=3 MWr32 len=1 (replay)","isError":false,"fields":{"type":"tlp","seq":"3","tlp":"MWr32","length_dw":"1","tc":"0","td":"false","ep":"false","bytes":"16","lcrc":"0xADEAB8AD","replay":"true"}},
+{"startTime":63200,"endTime":66400,"label":"Ack seq=2","isError":false,"fields":{"type":"ack","short_label":"Ack 2","seq":"2","crc":"0xF155"}}
+]
