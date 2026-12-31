@@ -1638,7 +1638,7 @@ def _(down: L.SerialStream, up: L.SerialStream) -> None:
     down.fts(4)
     down.skp()
     down.idle(4)
-    down.dllp(Dllp("updatefc_p", hdr=8, data=64))
+    down.dllp(Dllp("updatefc_p", hdr=32, data=256))          # the InitFC1-P limits again: no credit freed (§2.6.1.2)
     down.idle(4)
     up.idle(40)
     up.skp()
@@ -2153,8 +2153,8 @@ def _(down: Side, up: Side) -> None:
     up.idle(26)
     recover(down, up)
     both(down, up, lambda s: s.set("l0"))
-    down.dllp(Dllp("updatefc_p", hdr=8, data=64))
-    up.dllp(Dllp("updatefc_np", hdr=4, data=0))
+    down.dllp(Dllp("updatefc_p", hdr=32, data=256))            # dl_up's InitFC1-P limits: no credit freed
+    up.dllp(Dllp("updatefc_np", hdr=32, data=0))
     in_step_end(down, up)
 
 
@@ -2183,8 +2183,8 @@ def _(down: Side, up: Side) -> None:
     both(down, up, dl_up)
     recover(down, up, lock=(9, 13), cfg=(9, 20), idle=(16 * 4 + 16 * 11 + 32, 32))
     both(down, up, lambda s: s.set("l0"))
-    down.dllp(Dllp("updatefc_p", hdr=8, data=64))
-    up.dllp(Dllp("updatefc_np", hdr=4, data=0))
+    down.dllp(Dllp("updatefc_p", hdr=32, data=256))            # dl_up's InitFC1-P limits: no credit freed
+    up.dllp(Dllp("updatefc_np", hdr=32, data=0))
     in_step_end(down, up)
 
 

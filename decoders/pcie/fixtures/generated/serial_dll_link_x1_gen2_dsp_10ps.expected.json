@@ -9,5 +9,5 @@
 {"startTime":285260,"endTime":290060,"label":"TLP seq=3 MWr32 len=1 (replay)","isError":false,"fields":{"type":"tlp","seq":"3","tlp":"MWr32","length_dw":"1","tc":"0","td":"false","ep":"false","bytes":"16","lcrc":"0x8B6AE59E","replay":"true"}},
 {"startTime":292460,"endTime":294060,"label":"Ack seq=0","isError":false,"fields":{"type":"ack","short_label":"Ack 0","seq":"0","crc":"0xB362"}},
 {"startTime":300460,"endTime":305260,"label":"TLP seq=4 MWr32 len=1","isError":false,"fields":{"type":"tlp","seq":"4","tlp":"MWr32","length_dw":"1","tc":"0","td":"false","ep":"false","bytes":"16","lcrc":"0x90128DED","replay":"false"}},
-{"startTime":379040,"endTime":380640,"label":"UpdateFC-P VC0 H=8 D=64","isError":false,"fields":{"type":"updatefc_p","short_label":"UFC-P","vc":"0","hdr_fc":"8","data_fc":"64","crc":"0x3428"}}
+{"startTime":379040,"endTime":380640,"label":"UpdateFC-P VC0 H=32 D=256","isError":false,"fields":{"type":"updatefc_p","short_label":"UFC-P","vc":"0","hdr_fc":"32","data_fc":"256","crc":"0x8C35"}}
 ]
