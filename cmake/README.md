@@ -46,6 +46,7 @@ What you get (all names derive from `NAME`):
 | `pcie_pipe.unit.<file>` | one executable + test per `UNIT_TESTS` entry |
 | `pcie_pipe.golden.<generated\|captured>.<stem>` | `wcxhost --sort --check` on each fixture (order-insensitive, see below) |
 | `pcie_pipe.lifecycle.<generated\|captured>.<stem>` | `wcxhost --lifecycle` on each fixture |
+| `pcie_pipe.records.<generated\|captured>.<stem>` | with `RECORDS_OUTPUT <output>`: `wcxhost --records <output> --check` on each fixture that has a `<stem>.records.json` (ABI 1.4 record streams) |
 | `pcie_pipe.fuzz.replay` | the fuzz target over `fuzz/corpus/*` and `fuzz/regressions/*`, in every build, on every compiler |
 | `fuzz_pcie_pipe`, `pcie_pipe.fuzz.smoke` | the libFuzzer binary and a 5000-run smoke test (`WCX_FUZZ=ON` only). A test plugin passes `FUZZ_SMOKE_ONLY`: its binary is `smoke_<name>`, which the smoke test runs and CI's timed campaign over `bin/fuzz_*` skips, so campaign time goes to shipped decoders |
 
@@ -152,9 +153,21 @@ example's pretty-printed files work as is), but the canonical form, which
 ```
 wcxhost --plugin <lib> [--decoder <id>] --vcd <file> --bindings <file>
         [--param name=value]... [--slots N] [--out <file>] [--sort]
-        [--check <expected.json>] [--lifecycle] [--fuzz-seed <file>]
+        [--records <output>] [--check <expected.json>] [--lifecycle]
+        [--fuzz-seed <file>]
 wcxhost --plugin <lib> --list
 ```
+
+- `--records <output>` (ABI 1.4) requests that output in `config_json`
+  (`"outputs": {"<output>": true}`, as WaveCrux does when a reader is bound),
+  drains its records after every feed and the flush with the loader's
+  NEED_MORE_SLOTS retry, checks each one as the loader does, and prints the
+  records instead of the transactions: one line each, in host order (by
+  `start_fs`, then `end_fs`, stable), with exact femtosecond times:
+  `{"start_fs":N,"end_fs":N,"error":B,"fields":{...}}`, fields in the
+  output's order, `bytes` as `0x` hex. With `--check <file>` the file must be
+  exactly that text; the first differing line is reported. A
+  `<stem>.records.json` holds it.
 
 - Without `--check` the canonical transaction list goes to stdout (or
   `--out`). This is how to *look* at a decoder's output; it is never how an

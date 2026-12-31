@@ -245,7 +245,7 @@ static const wcx_signal_spec k_signals_w64[SIG_COUNT] = PCIE_SIGNALS(8u);
         width, kwidth) "\"parameters\":[" MANIFEST_PARAM_SCRAMBLING_PIPE                      \
                        "," MANIFEST_PARAM_SAMPLE_POINT "," MANIFEST_PARAM_COALESCE_DLLP       \
                        "," MANIFEST_PARAM_MAX_SKEW "," MANIFEST_PARAM_LANE_ORDER              \
-                       "," MANIFEST_PARAM_LINE_RATE "]}"
+                       "," MANIFEST_PARAM_LINE_RATE "]," MANIFEST_OUTPUTS_TLP "}"
 
 // With 15 optional lanes (§12.1) a manifest is about 9 KB, over the 4095
 // characters C17 requires a compiler to accept in one string literal. GCC,
@@ -886,43 +886,54 @@ static void pcie_flush(wcx_decoder *d, void *state) {
 #define PCIE_ARENA_MAX   ((size_t)PCIE_MAX_TX_PER_CALL * 1024u)
 #define PCIE_ARENA_BLOCK ((size_t)64u * 1024u)
 
-#define PCIE_CLASS(ident, id_str, name_str, manifest, sigs)          \
-    static WcDecoderHandle ident##_create(const char *config_json);  \
-    static const wcx_decoder_class ident = {                         \
-        .id = (id_str),                                              \
-        .display_name = (name_str),                                  \
-        .manifest_json = (manifest),                                 \
-        .signals = (sigs),                                           \
-        .signal_count = SIG_COUNT,                                   \
-        .state_size = sizeof(pcie_state),                            \
-        .max_transactions_per_call = PCIE_MAX_TX_PER_CALL,           \
-        .arena_block_bytes = PCIE_ARENA_BLOCK,                       \
-        .arena_max_bytes = PCIE_ARENA_MAX,                           \
-        .init = pcie_init,                                           \
-        .on_sample = pcie_sample,                                    \
-        .on_flush = pcie_flush,                                      \
-        .fini = pcie_fini,                                           \
-        .create = ident##_create,                                    \
-    };                                                               \
-    static WcDecoderHandle ident##_create(const char *config_json) { \
-        return wcx_decoder_create(&(ident), config_json);            \
+// §14: every record goes with a transaction (a TLP's), so a call produces at
+// most PCIE_MAX_TX_PER_CALL of them, each at most PCIE_TLP_MAX_BYTES (34 MB
+// for the worst call, a full scrambling-lock buffer of the longest TLPs).
+#define PCIE_RECORD_ARENA_MAX \
+    ((size_t)PCIE_MAX_TX_PER_CALL * (PCIE_TLP_MAX_BYTES + WCX_ARENA_ALIGN))
+
+#define PCIE_CLASS(ident, id_str, name_str, manifest, sigs, outs, nouts) \
+    static WcDecoderHandle ident##_create(const char *config_json);      \
+    static const wcx_decoder_class ident = {                             \
+        .id = (id_str),                                                  \
+        .display_name = (name_str),                                      \
+        .manifest_json = (manifest),                                     \
+        .signals = (sigs),                                               \
+        .signal_count = SIG_COUNT,                                       \
+        .state_size = sizeof(pcie_state),                                \
+        .max_transactions_per_call = PCIE_MAX_TX_PER_CALL,               \
+        .arena_block_bytes = PCIE_ARENA_BLOCK,                           \
+        .arena_max_bytes = PCIE_ARENA_MAX,                               \
+        .init = pcie_init,                                               \
+        .on_sample = pcie_sample,                                        \
+        .on_flush = pcie_flush,                                          \
+        .fini = pcie_fini,                                               \
+        .create = ident##_create,                                        \
+        .outputs = (outs),                                               \
+        .output_count = (nouts),                                         \
+        .max_records_per_call = PCIE_MAX_TX_PER_CALL,                    \
+        .record_arena_max_bytes = PCIE_RECORD_ARENA_MAX,                 \
+    };                                                                   \
+    static WcDecoderHandle ident##_create(const char *config_json) {     \
+        return wcx_decoder_create(&(ident), config_json);                \
     }
 
-PCIE_CLASS(k_pipe_w8, "ferrite.pcie_pipe_w8", "PCIe PIPE (8-bit)", k_manifest_pipe_w8, k_signals_w8)
+PCIE_CLASS(k_pipe_w8, "ferrite.pcie_pipe_w8", "PCIe PIPE (8-bit)", k_manifest_pipe_w8, k_signals_w8,
+           NULL, 0)
 PCIE_CLASS(k_pipe_w16, "ferrite.pcie_pipe_w16", "PCIe PIPE (16-bit)", k_manifest_pipe_w16,
-           k_signals_w16)
+           k_signals_w16, NULL, 0)
 PCIE_CLASS(k_pipe_w32, "ferrite.pcie_pipe_w32", "PCIe PIPE (32-bit)", k_manifest_pipe_w32,
-           k_signals_w32)
+           k_signals_w32, NULL, 0)
 PCIE_CLASS(k_pipe_w64, "ferrite.pcie_pipe_w64", "PCIe PIPE (64-bit)", k_manifest_pipe_w64,
-           k_signals_w64)
+           k_signals_w64, NULL, 0)
 PCIE_CLASS(k_dll_w8, "ferrite.pcie_dll_w8", "PCIe Data Link Layer (8-bit)", k_manifest_dll_w8,
-           k_signals_w8)
+           k_signals_w8, pcie_tlp_outputs, PCIE_OUT_COUNT)
 PCIE_CLASS(k_dll_w16, "ferrite.pcie_dll_w16", "PCIe Data Link Layer (16-bit)", k_manifest_dll_w16,
-           k_signals_w16)
+           k_signals_w16, pcie_tlp_outputs, PCIE_OUT_COUNT)
 PCIE_CLASS(k_dll_w32, "ferrite.pcie_dll_w32", "PCIe Data Link Layer (32-bit)", k_manifest_dll_w32,
-           k_signals_w32)
+           k_signals_w32, pcie_tlp_outputs, PCIE_OUT_COUNT)
 PCIE_CLASS(k_dll_w64, "ferrite.pcie_dll_w64", "PCIe Data Link Layer (64-bit)", k_manifest_dll_w64,
-           k_signals_w64)
+           k_signals_w64, pcie_tlp_outputs, PCIE_OUT_COUNT)
 
 static const pcie_variant k_variants[] = {
     {&k_pipe_w8, 1u, false},  {&k_pipe_w16, 2u, false}, {&k_pipe_w32, 4u, false},

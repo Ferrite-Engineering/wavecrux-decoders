@@ -75,6 +75,20 @@ transactions that overlap.
 Exit status: 0 success; 1 the output differs from `--check`; 2 bad usage or
 input; 3 the plugin broke the ABI contract.
 
-The complete option list (`--lifecycle`, `--slots`, `--fuzz-seed`) and the
+## Records another decoder reads
+
+A decoder that produces a record stream for other decoders (WaveCrux 2.1 and
+later), such as the PCIe Data Link Layer decoders' `tlp` output, prints its
+records instead of its transactions with `--records <output>`:
+
+```
+tools/wcxhost --plugin ./libwcx_pcie.so --vcd tb.vcd --bindings tb.bindings.json \
+    --records tlp
+```
+
+One line per record, in time order, with exact femtosecond times and the
+TLP bytes in hex. `--check` compares with a saved list the same way.
+
+The complete option list (`--lifecycle`, `--slots`, `--fuzz-seed`, `--records`) and the
 exact file formats are in the repository's
 [build system notes](https://github.com/Ferrite-Engineering/wavecrux-decoders/blob/main/cmake/README.md#wcxhost).

@@ -6,13 +6,19 @@
 //
 //   wcxhost --plugin <lib> [--decoder <id>] --vcd <file> --bindings <file>
 //           [--param name=value]... [--slots N] [--out <file>] [--sort]
-//           [--check <expected.json>] [--lifecycle] [--fuzz-seed <file>]
+//           [--records <output>] [--check <expected.json>] [--lifecycle]
+//           [--fuzz-seed <file>]
 //   wcxhost --plugin <lib> --list
 //
 // --sort prints and compares transactions in canonical order (startTime,
 // endTime, label, isError, fields) instead of emission order, so an expected
 // file need not predict the order in which a decoder emits transactions that
 // overlap in time.
+//
+// --records <output> (ABI 1.4) requests that output in config_json, drains
+// its records after every call as WaveCrux does, and prints (or, with
+// --check, compares) the records instead of the transactions: one canonical
+// line each, in host order, with exact femtosecond times (records.c).
 //
 // Exit status: 0 success; 1 output differs from --check, or a --lifecycle
 // check failed; 2 bad usage or input; 3 the plugin broke the ABI contract.
@@ -50,7 +56,8 @@ typedef struct options {
 static const char k_usage[] =
     "usage: wcxhost --plugin <lib> [--decoder <id>] --vcd <file> --bindings <file>\n"
     "               [--param name=value]... [--slots N] [--out <file>] [--sort]\n"
-    "               [--check <expected.json>] [--lifecycle] [--fuzz-seed <file>]\n"
+    "               [--records <output>] [--check <expected.json>] [--lifecycle]\n"
+    "               [--fuzz-seed <file>]\n"
     "       wcxhost --plugin <lib> --list\n"
     "See cmake/README.md for the bindings and expected-file formats.\n";
 
@@ -117,6 +124,8 @@ static int parse_args(options *o, int argc, char **argv) {
             o->out = argv[++i];
         } else if (strcmp(a, "--fuzz-seed") == 0) {
             o->fuzz_seed = argv[++i];
+        } else if (strcmp(a, "--records") == 0) {
+            o->setup.records_output = argv[++i];
         } else if (strcmp(a, "--slots") == 0) {
             if (!parse_slots(argv[++i], &o->slots)) {
                 return usage("--slots needs a number from 0 to 1000000");
@@ -196,7 +205,8 @@ static void run_notes(const wcxh_run *r) {
 }
 
 static int emit_output(const options *o, const wcxh_run *r) {
-    char *text = wcxh_format(&r->tx);
+    char *text =
+        o->setup.records_output != NULL ? wcxh_reclist_format(&r->rec) : wcxh_format(&r->tx);
     if (text == NULL) {
         (void)fputs("wcxhost: out of memory\n", stderr);
         return EXIT_USAGE;
@@ -256,6 +266,60 @@ static int check_expected(const char *path, bool sort, const wcxh_run *r) {
     return rc;
 }
 
+// The line of `text` that starts at line index `n` (0-based), up to its end;
+// "(no more records)" past the end.
+static void print_line(const char *text, size_t n) {
+    const char *p = text;
+    for (size_t i = 0; i < n && p != NULL; i++) {
+        p = strchr(p, '\n');
+        p = p != NULL ? p + 1 : NULL;
+    }
+    if (p == NULL || *p == '\0') {
+        (void)fputs("(no more records)", stderr);
+        return;
+    }
+    const char *e = strchr(p, '\n');
+    const size_t len = e != NULL ? (size_t)(e - p) : strlen(p);
+    (void)fwrite(p, 1, len, stderr);
+}
+
+// --records --check: the expected file is the canonical text (records.c);
+// the first differing line is reported.
+static int check_records(const char *path, const wcxh_run *r) {
+    char *want = NULL;
+    size_t len = 0;
+    wcx_error err = {{0}};
+    if (!wcx_tool_read_file(path, EXPECTED_MAX, &want, &len, &err)) {
+        wcx_tool_printf(stderr, "wcxhost: %s: %s\n", path, err.msg);
+        return EXIT_USAGE;
+    }
+    char *got = wcxh_reclist_format(&r->rec);
+    if (got == NULL) {
+        free(want);
+        return EXIT_USAGE;
+    }
+    int rc = 0;
+    if (strlen(got) != len || memcmp(got, want, len) != 0) {
+        size_t line = 0;
+        for (size_t i = 0; i < len && got[i] != '\0' && got[i] == want[i]; i++) {
+            line += got[i] == '\n' ? 1u : 0u;
+        }
+        wcx_tool_printf(stderr, "wcxhost: records differ from %s at line %lu\n  expected: ", path,
+                        (unsigned long)(line + 1u));
+        print_line(want, line);
+        (void)fputs("\n  actual:   ", stderr);
+        print_line(got, line);
+        (void)fputs("\n", stderr);
+        rc = EXIT_MISMATCH;
+    } else {
+        wcx_tool_printf(stdout, "wcxhost: %lu records match %s\n", (unsigned long)r->rec.count,
+                        path);
+    }
+    free(got);
+    free(want);
+    return rc;
+}
+
 static int decode(const options *o, const wcxh_input *in) {
     if (o->fuzz_seed != NULL) {
         wcx_error err = {{0}};
@@ -276,9 +340,11 @@ static int decode(const options *o, const wcxh_input *in) {
     if (o->sort) {
         wcxh_txlist_sort(&r.tx);
     }
+    wcxh_reclist_sort(&r.rec);
     int rc = emit_output(o, &r);
     if (rc == 0 && o->check != NULL) {
-        rc = check_expected(o->check, o->sort, &r);
+        rc = o->setup.records_output != NULL ? check_records(o->check, &r)
+                                             : check_expected(o->check, o->sort, &r);
     }
     if (r.violations > 0) {
         rc = EXIT_VIOLATION;

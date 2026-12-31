@@ -1,0 +1,5 @@
+[
+{"startTime":5,"endTime":6,"label":"V=0x5A","isError":false,"fields":{"edge":"1"}},
+{"startTime":15,"endTime":16,"label":"V=0xC3","isError":false,"fields":{"edge":"2"}},
+{"startTime":25,"endTime":26,"label":"V=0x0F","isError":false,"fields":{"edge":"3"}}
+]

@@ -47,6 +47,11 @@
 // transaction ceiling locks.
 #define PCIE_AUTO_ARENA_BLOCK ((size_t)64u * 1024u)
 #define PCIE_AUTO_ARENA_MAX   ((size_t)8u * 1024u * 1024u)
+// §14: bytes of the records buffered with them: at most one per buffered
+// transaction, each at most PCIE_TLP_MAX_BYTES, in two buffers (34 MB);
+// taken in blocks as needed, so a short capture holds little.
+#define PCIE_AUTO_REC_ARENA_MAX \
+    ((size_t)2u * PCIE_AUTO_BUFFER_CAP * (PCIE_TLP_MAX_BYTES + WCX_ARENA_ALIGN))
 
 typedef enum pcie_scrambling_param {
     PCIE_SCRAMBLING_AUTO = 0, // manifest enum order
@@ -79,10 +84,17 @@ typedef struct pcie_detector {
     bool have_sym;
     uint64_t last_sym_start_fs;
     uint64_t last_sym_end_fs;
+    // §14: the DLL decoders' `pcie.tlp` records.
+    bool records;        // the host drains `tlp`
+    uint8_t *body[2];    // each branch's kept packet body
+    wcx_arena rec_arena; // bytes of buffered records (auto only)
+    bool rec_arena_live;
 } pcie_detector;
 
-// Sets up the pipelines for the configured mode. False on allocation
-// failure (the detector is then safe to free).
+// Sets up the pipelines for the configured mode. A DLL decoder whose `tlp`
+// output the host drains (wcx_output_requested) also produces `pcie.tlp`
+// records (§14). False on allocation failure (the detector is then safe to
+// free).
 bool pcie_detector_init(pcie_detector *det, wcx_decoder *d, pcie_scrambling_param mode, bool dll,
                         bool coalesce, bool show_idle);
 void pcie_detector_free(pcie_detector *det);

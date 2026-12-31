@@ -90,6 +90,9 @@ static void append_body(pcie_pipeline *p, uint8_t value) {
     if (k->length < PCIE_HEAD_KEEP) {
         k->head[k->length] = value;
     }
+    if (p->body_buf != NULL && k->length < PCIE_BODY_KEEP_MAX) {
+        p->body_buf[k->length] = value; // §14
+    }
     // The CRC runs four bytes behind the data, so that at close it covers
     // everything but the LCRC still sitting in `tail`.
     if (p->tail_fill == 4u) {
@@ -131,6 +134,11 @@ static void close_packet(pcie_pipeline *p, const pcie_sym *s, bool edb) {
     ev.start_fs = p->unit_start_fs;
     ev.end_fs = s->end_fs;
     ev.u.packet = p->pkt;
+    if (p->body_buf != NULL) {
+        ev.u.packet.body = p->body_buf;
+        ev.u.packet.body_kept =
+            p->pkt.length < PCIE_BODY_KEEP_MAX ? p->pkt.length : PCIE_BODY_KEEP_MAX;
+    }
     if (p->pkt.crc_valid) {
         p->step_valid_packet = true;
         p->step_start_fs = ev.start_fs;
@@ -171,6 +179,11 @@ static void truncate_packet(pcie_pipeline *p, pcie_trunc_by by) {
     ev.u.truncated.tlp = p->pkt.tlp;
     ev.u.truncated.symbols = p->pkt.length;
     ev.u.truncated.by = by;
+    if (p->body_buf != NULL) {
+        ev.u.truncated.body = p->body_buf;
+        ev.u.truncated.body_kept =
+            p->pkt.length < PCIE_BODY_KEEP_MAX ? p->pkt.length : PCIE_BODY_KEEP_MAX;
+    }
     p->state = PST_OUT;
     report(p, &ev);
 }
@@ -491,6 +504,10 @@ void pcie_pipeline_init(pcie_pipeline *p, bool descramble_on, pcie_event_fn fn, 
 
 void pcie_pipeline_set_os_lanes(pcie_pipeline *p, const pcie_os_lanes *lanes) {
     p->next_os_lanes = lanes;
+}
+
+void pcie_pipeline_keep_bodies(pcie_pipeline *p, uint8_t *buf) {
+    p->body_buf = buf;
 }
 
 void pcie_pipeline_symbol(pcie_pipeline *p, const pcie_sym *s) {

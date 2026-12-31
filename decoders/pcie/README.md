@@ -262,9 +262,29 @@ stops on a held level is lost. With a lot of jitter on a Gen1 line, set
   checked (SPEC.md §13).
 - The DLL decoder's header decode is deliberately light (name, Length, TC,
   TD, EP). It does not check ECRC and does not interpret addresses, requester
-  ids or completion status; a TLP-level decoder is the place for that.
+  ids or completion status; a TLP-level decoder is the place for that, fed
+  from this one (see [Feeding a TLP decoder](#feeding-a-tlp-decoder)).
 - Scaled flow control (Gen4+) and the newer DLLP types (MR_Init,
   Data_Link_Feature, NOP) are reported as reserved.
+
+## Feeding a TLP decoder
+
+From WaveCrux 2.1 one decoder's output can feed another. The Data Link Layer
+decoders (`ferrite.pcie_dll_w8` to `_w64` and `ferrite.pcie_serial_dll`)
+produce a `pcie.tlp` stream: one record per TLP with its bytes (header, data,
+ECRC; no sequence number or LCRC), its sequence number and whether its LCRC
+matched, it was nullified, it was a replay or it was cut off. A TLP-level
+decoder that reads `pcie.tlp` is bound to a Data Link Layer row in the
+Inspector, so a PIPE or serial-line capture alone reaches the transaction
+layer even when the TLP interface sits inside a hard macro. One row decodes
+one direction; a decoder that pairs completions takes the other direction's
+row as a second input.
+
+The stream is documented in
+[`docs/streams/pcie.tlp.md`](../../docs/streams/pcie.tlp.md) and specified in
+SPEC.md §14. Records are made only when a reader is bound; an older WaveCrux
+sees the decoders exactly as before. To look at the records from the command
+line, add `--records tlp` to the `wcxhost` command below.
 
 ## Checking a decode without WaveCrux
 
@@ -305,6 +325,8 @@ ctest --preset dev -R pcie
 
 `tests/unit_*.c` hold the unit tests (CRCs, scrambler, 8b/10b, framing,
 both front ends, the serial line front end, scrambling detection, the
-plugin's ABI behaviour and multi-lane links), `tests/vcd/`
-hand-derived smoke fixtures, `fixtures/` the independently generated golden
-fixtures, and `fuzz/` the libFuzzer target and its seed corpus.
+plugin's ABI behaviour, `pcie.tlp` records and multi-lane links),
+`tests/vcd/` hand-derived smoke fixtures, `fixtures/` the independently
+generated golden fixtures (with `*.records.json`, the expected records, from
+`tools/generate_records.py`), and `fuzz/` the libFuzzer target and its seed
+corpus.

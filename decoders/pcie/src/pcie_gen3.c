@@ -111,6 +111,13 @@ bool pcie_gen3_init(pcie_gen3 *g, wcx_decoder *d, pcie_detector *det, unsigned b
             return false;
         }
     }
+    if (det->records) {
+        g->body_buf = malloc(PCIE_BODY_KEEP_MAX);
+        if (g->body_buf == NULL) {
+            g->failed = true; /* defensive: allocation failure */
+            return false;
+        }
+    }
     return true;
 }
 
@@ -119,6 +126,8 @@ void pcie_gen3_free(pcie_gen3 *g) {
         free(g->lane[l].q);
         g->lane[l].q = NULL;
     }
+    free(g->body_buf);
+    g->body_buf = NULL;
 }
 
 void pcie_gen3_begin(pcie_gen3 *g, const uint8_t *link, unsigned w) {
@@ -256,6 +265,9 @@ static void append_body(pcie_gen3 *g, uint8_t value) {
     if (k->length < PCIE_HEAD_KEEP) {
         k->head[k->length] = value;
     }
+    if (g->body_buf != NULL && k->length < PCIE_BODY_KEEP_MAX) {
+        g->body_buf[k->length] = value; // §14
+    }
     if (g->tail_fill == 4u) {
         k->crc32_before_tail = pcie_crc32_update(k->crc32_before_tail, k->tail[0]);
         k->tail[0] = k->tail[1];
@@ -277,6 +289,11 @@ static void emit_packet(pcie_gen3 *g, bool edb, uint64_t end_fs) {
     ev.start_fs = g->tok_start_fs;
     ev.end_fs = end_fs;
     ev.u.packet = g->pkt;
+    if (g->body_buf != NULL) {
+        ev.u.packet.body = g->body_buf;
+        ev.u.packet.body_kept =
+            g->pkt.length < PCIE_BODY_KEEP_MAX ? g->pkt.length : PCIE_BODY_KEEP_MAX;
+    }
     event(g, &ev);
 }
 
@@ -325,6 +342,11 @@ static void close_tokens(pcie_gen3 *g, bool drop, pcie_trunc_by by) {
         ev.u.truncated.tlp = g->pkt.tlp;
         ev.u.truncated.symbols = g->pkt.length;
         ev.u.truncated.by = by;
+        if (g->body_buf != NULL) {
+            ev.u.truncated.body = g->body_buf;
+            ev.u.truncated.body_kept =
+                g->pkt.length < PCIE_BODY_KEEP_MAX ? g->pkt.length : PCIE_BODY_KEEP_MAX;
+        }
         event(g, &ev);
     }
     g->pkt_open = false;

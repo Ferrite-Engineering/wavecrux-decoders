@@ -1,0 +1,8 @@
+[
+{"start_fs":1532800000,"end_fs":1628800000,"error":false,"fields":{"bytes":"0x400000010100b30f00001084bd7e4c20","seq":0,"lcrc_ok":true,"nullified":false,"replay":false,"truncated":false}},
+{"start_fs":2628600000,"end_fs":2676600000,"error":false,"fields":{"bytes":"0x4000000101007a0f000010283b85edfc","seq":1,"lcrc_ok":true,"nullified":false,"replay":false,"truncated":false}},
+{"start_fs":2676600000,"end_fs":2716600000,"error":false,"fields":{"bytes":"0x000000010100400f000010cc","seq":2,"lcrc_ok":true,"nullified":false,"replay":false,"truncated":false}},
+{"start_fs":2756600000,"end_fs":2804600000,"error":false,"fields":{"bytes":"0x400000010100060f0000106c369230b5","seq":3,"lcrc_ok":true,"nullified":false,"replay":false,"truncated":false}},
+{"start_fs":2852600000,"end_fs":2900600000,"error":false,"fields":{"bytes":"0x400000010100060f0000106c369230b5","seq":3,"lcrc_ok":true,"nullified":false,"replay":true,"truncated":false}},
+{"start_fs":3004600000,"end_fs":3052600000,"error":false,"fields":{"bytes":"0x400000010100930f000010b4329f726d","seq":4,"lcrc_ok":true,"nullified":false,"replay":false,"truncated":false}}
+]

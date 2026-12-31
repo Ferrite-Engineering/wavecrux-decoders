@@ -142,6 +142,7 @@ typedef struct pcie_gen3 {
     uint64_t xz_start_fs;
     uint64_t xz_end_fs;
     pcie_packet pkt;
+    uint8_t *body_buf;                  // §14: PCIE_BODY_KEEP_MAX bytes when records are on
     uint64_t last_offs[PCIE_MAX_LANES]; // alignment (§13.7)
     pcie_g3_lane lane[PCIE_MAX_LANES];  // logical order
     unsigned n;                         // symbols per edge and lane
@@ -166,7 +167,8 @@ typedef struct pcie_gen3 {
     uint8_t tok_buf[4];
 } pcie_gen3;
 
-// Allocates the lane queues. False on allocation failure (then safe to free).
+// Allocates the lane queues, and a body buffer when the detector produces
+// `pcie.tlp` records (§14). False on allocation failure (then safe to free).
 bool pcie_gen3_init(pcie_gen3 *g, wcx_decoder *d, pcie_detector *det, unsigned bound, unsigned n,
                     unsigned max_skew, bool scr_off, bool dll);
 void pcie_gen3_free(pcie_gen3 *g);

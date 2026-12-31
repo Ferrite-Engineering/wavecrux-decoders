@@ -80,5 +80,7 @@ wcx_add_decoder(
     ID           test.pcie_tlp_echo
     SOURCES      tests/plugins/stream_echo_plugin.c
     UNIT_TESTS   tests/plugins/test_stream_lifecycle.c
+    FIXTURES_DIR tests/plugins/stream_fixtures
     FUZZ_TARGET  tests/plugins/stream_fuzz/fuzz_stream_echo.c
-    FUZZ_SMOKE_ONLY)
+    FUZZ_SMOKE_ONLY
+    RECORDS_OUTPUT count)

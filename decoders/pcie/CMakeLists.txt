@@ -27,7 +27,14 @@ wcx_add_decoder(
     INCLUDE_DIRS src
     UNIT_TESTS   ${_pcie_unit_tests}
     FIXTURES_DIR fixtures
-    FUZZ_TARGET  fuzz/fuzz_pcie.c)
+    FUZZ_TARGET  fuzz/fuzz_pcie.c
+    RECORDS_OUTPUT tlp)
+
+# SPEC.md §14: every fixtures/*/<stem>.records.json is what the reference
+# decoder gives (tools/generate_records.py); fail if one would change.
+add_test(NAME pcie.records.reproducible
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_records.py"
+                 --check)
 
 # Hand-written smoke fixtures (tests/vcd/README.md derives every expected
 # transaction by hand): the same golden + lifecycle pair as fixtures/, under

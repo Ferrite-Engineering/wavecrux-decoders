@@ -56,7 +56,49 @@ WCX_TEST(ten_decoders_register_in_spec_order) {
         WCX_CHECK_STR_EQ(defs[i].display_name, k_expected[i].name);
         WCX_CHECK(defs[i].create != NULL && defs[i].feed != NULL && defs[i].flush != NULL &&
                   defs[i].destroy != NULL);
-        WCX_CHECK(defs[i].streams == NULL && defs[i]._reserved1 == 0);
+        // §14: only the Data Link Layer decoders produce a stream.
+        WCX_CHECK((defs[i].streams != NULL) == k_expected[i].dll);
+        WCX_CHECK_EQ_U64(defs[i]._reserved1, 0);
+    }
+    WCX_CHECK(defs[8].streams == NULL);
+    WCX_REQUIRE(defs[9].streams != NULL);
+    WCX_CHECK_EQ_U64(defs[9].streams->struct_size, sizeof(WcDecoderStreams));
+    WCX_CHECK(defs[9].streams->drain_records != NULL);
+}
+
+// §14: the five DLL decoders declare one output, `tlp`, of `pcie.tlp` v1
+// with the six fields of docs/streams/pcie.tlp.md in that order; the five
+// symbol-level decoders declare none.
+WCX_TEST(dll_decoders_declare_the_tlp_stream) {
+    WcDecoderDef defs[10];
+    size_t n = 10;
+    WCX_REQUIRE(wavecrux_decoder_register(defs, &n) == WC_DECODER_OK);
+    static const char *const names[6] = {"bytes",     "seq",    "lcrc_ok",
+                                         "nullified", "replay", "truncated"};
+    static const wcx_field_type types[6] = {WCX_FIELD_BYTES, WCX_FIELD_U64,  WCX_FIELD_BOOL,
+                                            WCX_FIELD_BOOL,  WCX_FIELD_BOOL, WCX_FIELD_BOOL};
+    for (size_t i = 0; i < 10; i++) {
+        wcx_manifest m;
+        wcx_error err = {{0}};
+        WCX_REQUIRE(wcx_manifest_parse(&m, defs[i].manifest_json, &err));
+        const bool dll = i == 9 || (i < 8 && k_expected[i].dll);
+        WCX_CHECK_EQ_U64(m.output_count, dll ? 1u : 0u);
+        WCX_CHECK_EQ_U64(m.input_count, 0);
+        if (dll && m.output_count == 1) {
+            const wcx_manifest_port *p = &m.outputs[0];
+            WCX_CHECK(wcx_jdoc_string_equals(&m.doc, p->name, "tlp"));
+            WCX_CHECK(wcx_jdoc_string_equals(&m.doc, p->stream, "pcie.tlp"));
+            WCX_CHECK_EQ_U64(p->version, 1);
+            WCX_REQUIRE(p->field_count == 6);
+            for (size_t f = 0; f < 6; f++) {
+                const wcx_manifest_field *mf = &m.fields[p->first_field + f];
+                WCX_CHECK(wcx_jdoc_string_equals(&m.doc, mf->name, names[f]));
+                WCX_CHECK_EQ_U64(mf->type, types[f]);
+                WCX_CHECK(!mf->optional);
+                WCX_CHECK_EQ_U64(mf->unit, WCX_JSON_NONE);
+            }
+        }
+        wcx_manifest_free(&m);
     }
 }
 
@@ -601,6 +643,7 @@ WCX_TEST(parameters_are_checked_and_plumbed) {
 int main(void) {
     wcx_test t = WCX_TEST_INIT;
     WCX_RUN(&t, ten_decoders_register_in_spec_order);
+    WCX_RUN(&t, dll_decoders_declare_the_tlp_stream);
     WCX_RUN(&t, manifests_declare_the_spec_signals_and_parameters);
     WCX_RUN(&t, manifests_declare_the_gen3_signals);
     WCX_RUN(&t, symbol_times_use_the_measured_period);

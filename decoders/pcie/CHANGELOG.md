@@ -8,6 +8,16 @@ All notable changes to the PCIe decoders (`wcx_pcie`). The format is
 
 ### Added
 
+- A `pcie.tlp` record stream from the five Data Link Layer decoders
+  (`SPEC.md` §14, `docs/streams/pcie.tlp.md`; plugin ABI 1.4, WaveCrux 2.1):
+  output `tlp`, one record per TLP with its bytes (no sequence number, no
+  LCRC), `seq`, `lcrc_ok`, `nullified`, `replay` and `truncated`, at the
+  TLP transaction's times, flagged as an error when the receiver would
+  discard it. A TLP-level decoder bound to a Data Link Layer row then reads
+  the TLPs of a PIPE or serial-line capture. Records are made only when the
+  host requests the output; otherwise nothing changes, and an older WaveCrux
+  ignores the declaration (`min_wavecrux` stays 1.0.1). Expected records for
+  43 fixtures come from the reference decoder (`tools/generate_records.py`).
 - 8.0 GT/s (Gen3, 128b/130b) in the PIPE and Data Link Layer decoders
   (`SPEC.md` §13), x1 to x16, version 0.4.0. New optional signals `rate`,
   `startblock`, `syncheader` and `datavalid` (and lane l's own

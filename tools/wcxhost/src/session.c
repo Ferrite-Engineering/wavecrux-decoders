@@ -32,6 +32,7 @@ typedef struct session {
     size_t bits_len;
     size_t cursors[WCX_MAX_SIGNALS];
     bool stopped;
+    size_t rec_slots; // ABI 1.4: the record buffer, grown as the loader grows it
 } session;
 
 static void note(char *slot, size_t cap, unsigned *counter, const char *fmt, va_list ap)
@@ -195,6 +196,17 @@ static void call_plugin(session *s, const WcSample *sample) {
         }
         if (!copy_transactions(s, count, name)) {
             s->stopped = true;
+            return;
+        }
+        // ABI 1.4 call order: drain_records after every feed and the flush
+        // when an output is requested (_drainRecords); a broken record stops
+        // the instance there, as in the loader.
+        char why[256] = {0};
+        if (s->in->records &&
+            !wcxh_drain_records(&s->in->manifest, s->in->record_port, s->in->def, s->handle,
+                                &s->rec_slots, &s->r->rec, why, sizeof why)) {
+            violation(s->r, "%s: %s", name, why);
+            s->stopped = true;
         }
         return;
     }
@@ -250,6 +262,7 @@ static bool session_open(session *s, const wcxh_input *in, const wcxh_run_opts *
     s->in = in;
     s->o = o;
     s->r = r;
+    s->rec_slots = 64; // the loader's first record buffer (design §6.4)
     if (!alloc_tx(s, o->slots)) {
         return false;
     }
@@ -325,5 +338,6 @@ void wcxh_txlist_free(wcxh_txlist *l) {
 void wcxh_run_free(wcxh_run *r) {
     if (r != NULL) {
         wcxh_txlist_free(&r->tx);
+        wcxh_reclist_free(&r->rec);
     }
 }

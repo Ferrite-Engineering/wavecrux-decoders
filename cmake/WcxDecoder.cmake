@@ -12,6 +12,7 @@
 #       [FIXTURES_DIR <dir>]             # holds generated/ and captured/
 #       [FUZZ_TARGET <c file>]           # defines LLVMFuzzerTestOneInput
 #       [FUZZ_SMOKE_ONLY]                # test plugins: no CI fuzz campaign
+#       [RECORDS_OUTPUT <output>]        # ABI 1.4: the output <stem>.records.json lists
 #       [INCLUDE_DIRS <dirs...>])        # private include dirs for the sources
 #
 # Targets created (all prefixed with the short name):
@@ -33,6 +34,8 @@
 #   <short>.unit.<test>               each unit test
 #   <short>.golden.<kind>.<fixture>   wcxhost --check against .expected.json
 #   <short>.lifecycle.<kind>.<fixture> wcxhost --lifecycle on that fixture
+#   <short>.records.<kind>.<fixture>  wcxhost --records <output> --check against
+#                                     .records.json, for fixtures that have one
 #   <short>.fuzz.replay               corpus + regressions through the target
 #   <short>.fuzz.smoke                (WCX_FUZZ) a short libFuzzer run
 
@@ -88,7 +91,7 @@ function(wcx_add_unit_test test_name exe_name source)
 endfunction()
 
 function(wcx_add_decoder)
-    cmake_parse_arguments(ARG "FUZZ_SMOKE_ONLY" "NAME;ID;FIXTURES_DIR;FUZZ_TARGET"
+    cmake_parse_arguments(ARG "FUZZ_SMOKE_ONLY" "NAME;ID;FIXTURES_DIR;FUZZ_TARGET;RECORDS_OUTPUT"
                           "SOURCES;UNIT_TESTS;INCLUDE_DIRS" ${ARGN})
     if(NOT ARG_NAME OR NOT ARG_ID OR NOT ARG_SOURCES)
         message(FATAL_ERROR "wcx_add_decoder: NAME, ID and SOURCES are required")
@@ -155,9 +158,15 @@ function(wcx_add_decoder)
         get_filename_component(fixtures "${ARG_FIXTURES_DIR}" ABSOLUTE)
         foreach(kind IN ITEMS generated captured)
             file(GLOB vcds CONFIGURE_DEPENDS "${fixtures}/${kind}/*.vcd")
+            # Globbed only so that adding a records file reconfigures.
+            file(GLOB _records_files CONFIGURE_DEPENDS "${fixtures}/${kind}/*.records.json")
             list(SORT vcds)
             foreach(vcd IN LISTS vcds)
                 wcx_add_fixture_tests(${short} ${lib} ${ARG_ID} ${kind} "${vcd}")
+                if(ARG_RECORDS_OUTPUT)
+                    wcx_add_records_test(${short} ${lib} ${ARG_ID} ${kind} "${vcd}"
+                                         ${ARG_RECORDS_OUTPUT})
+                endif()
             endforeach()
         endforeach()
     endif()
@@ -226,4 +235,23 @@ function(wcx_add_fixture_tests short lib id kind vcd)
     add_test(NAME ${short}.lifecycle.${kind}.${stem}
              COMMAND wcxhost ${common_args} --lifecycle)
     wcx_test_environment(${short}.golden.${kind}.${stem} ${short}.lifecycle.${kind}.${stem})
+endfunction()
+
+# wcx_add_records_test(<short> <lib target> <decoder id> <kind> <vcd> <output>)
+#
+# ABI 1.4: when the fixture has a sibling <stem>.records.json (the records of
+# <output>, from a source other than the plugin), `wcxhost --records <output>`
+# must print exactly it: records in host order with exact femtosecond times.
+function(wcx_add_records_test short lib id kind vcd output)
+    get_filename_component(dir "${vcd}" DIRECTORY)
+    get_filename_component(stem "${vcd}" NAME_WLE)
+    set(records "${dir}/${stem}.records.json")
+    if(NOT EXISTS "${records}")
+        return()
+    endif()
+    add_test(NAME ${short}.records.${kind}.${stem}
+             COMMAND wcxhost --plugin "$<TARGET_FILE:${lib}>" --decoder "${id}" --vcd "${vcd}"
+                     --bindings "${dir}/${stem}.bindings.json" --records "${output}"
+                     --check "${records}")
+    wcx_test_environment(${short}.records.${kind}.${stem})
 endfunction()

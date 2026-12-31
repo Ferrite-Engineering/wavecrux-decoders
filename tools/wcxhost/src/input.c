@@ -321,6 +321,23 @@ bool wcxh_input_build(wcxh_input *in, const wcxh_plugin *p, const wcxh_setup *s,
     }
     in->fs_per_tick =
         wcxh_fs_per_tick(in->vcd.has_timescale, in->vcd.ts_factor, in->vcd.ts_exponent);
+    if (s->records_output != NULL) {
+        // ABI 1.4: the host requests an output only when a reader is bound;
+        // --records plays that reader.
+        in->records = true;
+        in->record_port = SIZE_MAX;
+        for (size_t i = 0; i < in->manifest.output_count; i++) {
+            if (wcx_jdoc_string_equals(&in->manifest.doc, in->manifest.outputs[i].name,
+                                       s->records_output)) {
+                in->record_port = i;
+            }
+        }
+        if (in->record_port == SIZE_MAX) {
+            wcx_error_set(err, "decoder %s declares no output named \"%s\"", in->def->id,
+                          s->records_output);
+            return false;
+        }
+    }
     in->config_json = wcxh_build_config(in, NULL);
     if (in->config_json == NULL) {
         wcx_error_set(err, "out of memory");
@@ -375,6 +392,15 @@ char *wcxh_build_config(const wcxh_input *in, const wcxh_config_variant *v) {
     put_object(&sb, in, true, v);
     wcxh_sb_puts(&sb, ",\"options\":");
     put_object(&sb, in, true, v);
+    if (in->records) {
+        // ABI 1.4 _serializeConfig: {"outputs": {"<output>": true}}.
+        char name[NAME_CAP] = {0};
+        WCX_IGNORE(wcx_manifest_text(&in->manifest, in->manifest.outputs[in->record_port].name,
+                                     name, sizeof name));
+        wcxh_sb_puts(&sb, ",\"outputs\":{");
+        wcxh_dart_string(&sb, name, strlen(name));
+        wcxh_sb_puts(&sb, ":true}");
+    }
     wcxh_sb_putc(&sb, '}');
     return wcxh_sb_take(&sb);
 }

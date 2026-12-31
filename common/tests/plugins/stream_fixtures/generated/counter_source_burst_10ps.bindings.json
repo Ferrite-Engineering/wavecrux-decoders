@@ -1,0 +1,5 @@
+{
+  "decoder": "test.counter_source",
+  "signal_bindings": {"clk": "tb.clk", "data": "tb.data"},
+  "parameters": {"burst": 2, "tag": "t1"}
+}

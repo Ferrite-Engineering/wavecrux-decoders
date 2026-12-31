@@ -3909,10 +3909,13 @@ def main() -> int:
                     bad.append(f"missing: {fname}")
             if os.path.isdir(GENERATED):
                 for fname in sorted(os.listdir(GENERATED)):
-                    if fname not in files:
+                    # <stem>.records.json (SPEC §14) are generate_records.py's, checked below.
+                    if fname not in files and not fname.endswith(".records.json"):
                         bad.append(f"stale (not generated any more): {fname}")
         import capture_check  # noqa: E402  (captured fixture: expected vs the reference decoder)
         bad += capture_check.check()
+        import generate_records  # noqa: E402  (SPEC §14: expected records vs the reference decoder)
+        bad += generate_records.run(check=True, quiet=True)
         if bad:
             print("fixtures are out of date:\n  " + "\n  ".join(bad))
             return 1
@@ -3920,6 +3923,9 @@ def main() -> int:
         return 0
     files = generate(args.out)
     print(f"wrote {len(files)} files ({len(FIXTURES)} fixtures) to {args.out}")
+    if os.path.abspath(args.out) == os.path.abspath(GENERATED):
+        import generate_records  # noqa: E402  (SPEC §14: the records follow the fixtures)
+        return 1 if generate_records.run(check=False, quiet=False) else 0
     return 0
 
 

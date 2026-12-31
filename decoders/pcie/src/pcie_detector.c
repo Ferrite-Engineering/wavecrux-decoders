@@ -5,6 +5,7 @@
 
 #include "pcie_detector.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "wcx/json_writer.h"
@@ -12,12 +13,17 @@
 #define BR_OFF 0u
 #define BR_ON  1u
 
-static void branch_init(pcie_detector *det, unsigned i, bool descramble, bool buffered,
+// §14: the record arena's block: one longest TLP and then some.
+#define REC_ARENA_BLOCK ((size_t)64u * 1024u)
+
+static bool branch_init(pcie_detector *det, unsigned i, bool descramble, bool buffered,
                         bool coalesce, bool show_idle) {
     pcie_branch *b = &det->br[i];
     b->sink.d = det->d;
     b->sink.buf = buffered ? &b->buf : NULL;
     b->sink.buf_arena = &det->arena;
+    b->sink.rec_arena = &det->rec_arena;
+    b->sink.records = det->records;
     if (det->dll) {
         pcie_dll_fe_init(&b->fe.dll_fe, &b->sink, coalesce);
         pcie_pipeline_init(&b->pipe, descramble, pcie_dll_fe_event, &b->fe.dll_fe);
@@ -25,6 +31,14 @@ static void branch_init(pcie_detector *det, unsigned i, bool descramble, bool bu
         pcie_pipe_fe_init(&b->fe.pipe_fe, &b->sink, coalesce, show_idle);
         pcie_pipeline_init(&b->pipe, descramble, pcie_pipe_fe_event, &b->fe.pipe_fe);
     }
+    if (det->records) {
+        det->body[i] = malloc(PCIE_BODY_KEEP_MAX);
+        if (det->body[i] == NULL) {
+            return false; /* defensive: allocation failure */
+        }
+        pcie_pipeline_keep_bodies(&b->pipe, det->body[i]);
+    }
+    return true;
 }
 
 bool pcie_detector_init(pcie_detector *det, wcx_decoder *d, pcie_scrambling_param mode, bool dll,
@@ -33,35 +47,51 @@ bool pcie_detector_init(pcie_detector *det, wcx_decoder *d, pcie_scrambling_para
     det->d = d;
     det->dll = dll;
     det->mode = mode;
+    det->records = dll && wcx_output_requested(d, PCIE_OUT_TLP);
     if (mode != PCIE_SCRAMBLING_AUTO) {
         det->branches = 1;
         det->locked = true;
         det->winner = 0;
-        branch_init(det, 0, mode == PCIE_SCRAMBLING_ON, false, coalesce, show_idle);
-        return true;
+        return branch_init(det, 0, mode == PCIE_SCRAMBLING_ON, false, coalesce, show_idle);
     }
     det->branches = 2;
     if (!wcx_arena_init(&det->arena, PCIE_AUTO_ARENA_BLOCK, PCIE_AUTO_ARENA_MAX)) {
         return false; /* defensive: allocation failure */
     }
     det->arena_live = true;
-    for (unsigned i = 0; i < 2u; i++) {
-        if (!pcie_txbuf_init(&det->br[i].buf, PCIE_AUTO_BUFFER_CAP)) {
+    if (det->records) {
+        if (!wcx_arena_init(&det->rec_arena, REC_ARENA_BLOCK, PCIE_AUTO_REC_ARENA_MAX)) {
             return false; /* defensive: allocation failure */
         }
-        branch_init(det, i, i == BR_ON, true, coalesce, show_idle);
+        det->rec_arena_live = true;
+    }
+    for (unsigned i = 0; i < 2u; i++) {
+        if (!pcie_txbuf_init(&det->br[i].buf, PCIE_AUTO_BUFFER_CAP) ||
+            !branch_init(det, i, i == BR_ON, true, coalesce, show_idle)) {
+            return false; /* defensive: allocation failure */
+        }
     }
     return true;
+}
+
+static void free_rec_arena(pcie_detector *det) {
+    if (det->rec_arena_live) {
+        wcx_arena_free(&det->rec_arena);
+        det->rec_arena_live = false;
+    }
 }
 
 void pcie_detector_free(pcie_detector *det) {
     for (unsigned i = 0; i < 2u; i++) {
         pcie_txbuf_free(&det->br[i].buf);
+        free(det->body[i]);
+        det->body[i] = NULL;
     }
     if (det->arena_live) {
         wcx_arena_free(&det->arena);
         det->arena_live = false;
     }
+    free_rec_arena(det);
 }
 
 void pcie_detector_begin_call(pcie_detector *det) {
@@ -88,7 +118,12 @@ static void lock(pcie_detector *det, unsigned winner, const char *label, const c
         const pcie_tx *t = &w->buf.items[i];
         // Strings point into det->arena, which lives until the next call.
         (void)wcx_emit(det->d, t->start_fs, t->end_fs, t->label, t->fields, t->is_error);
+        if (t->has_rec) {
+            // §14: the record follows its transaction; the base copies its bytes.
+            pcie_tlp_rec_emit(det->d, &t->rec, t->start_fs, t->end_fs);
+        }
     }
+    free_rec_arena(det);
     wcx_json j;
     wcx_json_begin(&j, wcx_decoder_arena(det->d));
     wcx_json_add_str(&j, "type", "scrambling_detected");

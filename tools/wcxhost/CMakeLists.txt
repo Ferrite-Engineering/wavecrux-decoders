@@ -11,6 +11,7 @@ add_library(wcxhost_core STATIC
     src/output.c
     src/plugin.c
     src/platform.c
+    src/records.c
     src/sb.c
     src/session.c
     src/vcd.c)
@@ -64,3 +65,23 @@ add_test(NAME wcxhost.param_override
 set_tests_properties(wcxhost.param_override PROPERTIES
     PASS_REGULAR_EXPRESSION "\"label\":\"Q=0x5A\"")
 wcx_test_environment(wcxhost.check.reports_first_difference wcxhost.list wcxhost.param_override)
+
+# ABI 1.4 --records against the stream test plugin: a wrong records file
+# fails at its first differing line, and an output the decoder does not
+# declare is a usage error.
+set(_wcxh_stream "${WCX_SOURCE_DIR}/common/tests/plugins/stream_fixtures/generated")
+add_test(NAME wcxhost.records.reports_first_difference
+         COMMAND wcxhost --plugin "$<TARGET_FILE:wcx_stream_echo>"
+                 --vcd "${_wcxh_stream}/counter_source_burst_10ps.vcd"
+                 --bindings "${_wcxh_stream}/counter_source_burst_10ps.bindings.json"
+                 --records count --check "${_wcxh_tests}/wrong.records.json")
+set_tests_properties(wcxhost.records.reports_first_difference PROPERTIES
+    PASS_REGULAR_EXPRESSION "records differ from .*wrong.records.json at line 3.*\"value\":91")
+add_test(NAME wcxhost.records.unknown_output
+         COMMAND wcxhost --plugin "$<TARGET_FILE:wcx_stream_echo>"
+                 --vcd "${_wcxh_stream}/counter_source_burst_10ps.vcd"
+                 --bindings "${_wcxh_stream}/counter_source_burst_10ps.bindings.json"
+                 --records nosuch)
+set_tests_properties(wcxhost.records.unknown_output PROPERTIES
+    PASS_REGULAR_EXPRESSION "declares no output named \"nosuch\"")
+wcx_test_environment(wcxhost.records.reports_first_difference wcxhost.records.unknown_output)

@@ -458,6 +458,18 @@ static void emit_tlp_length(pcie_dll_fe *fe, const pcie_event *ev) {
                    true);
 }
 
+// §14: the record of a TLP with a valid body length, ended by END or EDB.
+static pcie_tlp_rec tlp_record(const pcie_packet *p, uint32_t seq, bool lcrc_ok, bool replay) {
+    pcie_tlp_rec rec;
+    memset(&rec, 0, sizeof rec);
+    rec.seq = seq;
+    rec.lcrc_ok = lcrc_ok;
+    rec.nullified = p->edb;
+    rec.replay = replay;
+    pcie_tlp_bytes(p->body, p->body_kept, p->length, true, &rec);
+    return rec;
+}
+
 // EDB: a nullified TLP when the LCRC is the inverse of the correct one,
 // otherwise an error (§8.2).
 static void emit_tlp_edb(pcie_dll_fe *fe, const pcie_event *ev, const uint8_t want[4]) {
@@ -468,6 +480,9 @@ static void emit_tlp_edb(pcie_dll_fe *fe, const pcie_event *ev, const uint8_t wa
     for (unsigned i = 0; i < 4u; i++) {
         inverse = inverse && p->tail[i] == (uint8_t)~want[i];
     }
+    // §14: lcrc_ok is whether the LCRC equals the CRC of the contents, so a
+    // correctly nullified TLP (which carries the inverse) has it false.
+    const pcie_tlp_rec rec = tlp_record(p, seq, memcmp(want, p->tail, 4) == 0, false);
     wcx_json j;
     wcx_json_begin(&j, a);
     if (inverse) {
@@ -475,9 +490,9 @@ static void emit_tlp_edb(pcie_dll_fe *fe, const pcie_event *ev, const uint8_t wa
         decode_header(a, p, &h);
         wcx_json_add_str(&j, "type", "tlp_nullified");
         add_header_fields(&j, seq, &h, p->tail);
-        pcie_sink_emit(fe->sink, ev->start_fs, ev->end_fs,
-                       wcx_arena_printf(a, "Nullified TLP seq=%u %s", (unsigned)seq, h.name),
-                       wcx_json_end(&j), false);
+        pcie_sink_emit_tlp(fe->sink, ev->start_fs, ev->end_fs,
+                           wcx_arena_printf(a, "Nullified TLP seq=%u %s", (unsigned)seq, h.name),
+                           wcx_json_end(&j), false, &rec);
         return;
     }
     wcx_json_add_str(&j, "type", "tlp_edb");
@@ -485,9 +500,9 @@ static void emit_tlp_edb(pcie_dll_fe *fe, const pcie_event *ev, const uint8_t wa
     wcx_json_add_u64(&j, "bytes", p->length - TLP_FRAME_OVER);
     wcx_json_add_str(&j, "error",
                      "A TLP ended by EDB must carry the inverted LCRC of a nullified TLP.");
-    pcie_sink_emit(fe->sink, ev->start_fs, ev->end_fs,
-                   wcx_arena_printf(a, "TLP ended by EDB seq=%u", (unsigned)seq), wcx_json_end(&j),
-                   true);
+    pcie_sink_emit_tlp(fe->sink, ev->start_fs, ev->end_fs,
+                       wcx_arena_printf(a, "TLP ended by EDB seq=%u", (unsigned)seq),
+                       wcx_json_end(&j), true, &rec);
 }
 
 typedef enum seq_status { SEQ_NORMAL, SEQ_REPLAY, SEQ_ERROR } seq_status;
@@ -561,7 +576,9 @@ static void emit_tlp_end(pcie_dll_fe *fe, const pcie_event *ev, const uint8_t wa
     if (error != NULL) {
         wcx_json_add_str(&j, "error", error);
     }
-    pcie_sink_emit(fe->sink, ev->start_fs, ev->end_fs, label, wcx_json_end(&j), error != NULL);
+    const pcie_tlp_rec rec = tlp_record(p, seq, lcrc_ok, st == SEQ_REPLAY);
+    pcie_sink_emit_tlp(fe->sink, ev->start_fs, ev->end_fs, label, wcx_json_end(&j), error != NULL,
+                       &rec);
 }
 
 static void emit_tlp(pcie_dll_fe *fe, const pcie_event *ev) {

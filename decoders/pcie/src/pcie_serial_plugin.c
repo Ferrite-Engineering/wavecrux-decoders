@@ -59,7 +59,8 @@ static const char k_manifest_serial_dll[] =
     "8b/10b): DLLPs with CRC-16 checks, TLPs with LCRC checks, header names and sequence "
     "tracking, with 8b/10b, disparity and symbol alignment errors\","
     "\"category\":\"highSpeed\"," MANIFEST_SERIAL_SIGNALS "\"parameters\":[" MANIFEST_PARAM_RATE
-    "," MANIFEST_PARAM_INVERT "," MANIFEST_PARAM_SCRAMBLING "," MANIFEST_PARAM_COALESCE_DLLP "]}";
+    "," MANIFEST_PARAM_INVERT "," MANIFEST_PARAM_SCRAMBLING "," MANIFEST_PARAM_COALESCE_DLLP
+    "]," MANIFEST_OUTPUTS_TLP "}";
 
 // Manifest enum order matches pcie_rate_param and pcie_scrambling_param.
 static const char *const k_rates[] = {"auto", "gen1", "gen2"};
@@ -244,6 +245,11 @@ static void serial_flush(wcx_decoder *d, void *state) {
 // idle period. 4096 + 1024 covers that with room to spare.
 #define SERIAL_MAX_TX_PER_CALL (PCIE_AUTO_LOCK_TRANSACTIONS + 1024u)
 
+// §14: one record per TLP transaction at most, each at most
+// PCIE_TLP_MAX_BYTES.
+#define SERIAL_RECORD_ARENA_MAX \
+    ((size_t)SERIAL_MAX_TX_PER_CALL * (PCIE_TLP_MAX_BYTES + WCX_ARENA_ALIGN))
+
 static WcDecoderHandle serial_create(const char *config_json);
 static WcDecoderHandle serial_dll_create(const char *config_json);
 
@@ -275,6 +281,10 @@ const wcx_decoder_class pcie_serial_dll_class = {
     .on_flush = serial_flush,
     .fini = serial_fini,
     .create = serial_dll_create,
+    .outputs = pcie_tlp_outputs,
+    .output_count = PCIE_OUT_COUNT,
+    .max_records_per_call = SERIAL_MAX_TX_PER_CALL,
+    .record_arena_max_bytes = SERIAL_RECORD_ARENA_MAX,
 };
 
 static WcDecoderHandle serial_create(const char *config_json) {

@@ -6,6 +6,8 @@
 
 #include "pcie_fe_common.h"
 
+#include <string.h>
+
 #include "wcx/json_writer.h"
 
 uint32_t pcie_tlp_seq(const uint8_t head[PCIE_HEAD_KEEP]) {
@@ -59,9 +61,25 @@ static void emit_truncated(pcie_sink *sink, const pcie_event *ev) {
     wcx_json_add_str(&j, "error",
                      ev->gen3 ? "The packet ended before the length its token gives." // §13.10
                               : "The packet ended without END or EDB.");
-    pcie_sink_emit(sink, ev->start_fs, ev->end_fs,
-                   wcx_arena_printf(a, "Packet truncated by %s", trunc_by_name(ev->u.truncated.by)),
-                   wcx_json_end(&j), true);
+    const char *label =
+        wcx_arena_printf(a, "Packet truncated by %s", trunc_by_name(ev->u.truncated.by));
+    if (!ev->u.truncated.tlp) {
+        pcie_sink_emit(sink, ev->start_fs, ev->end_fs, label, wcx_json_end(&j), true);
+        return;
+    }
+    // §14: a cut TLP is still a record: what arrived after the sequence
+    // number, flagged truncated (no LCRC was received to check).
+    pcie_tlp_rec rec;
+    memset(&rec, 0, sizeof rec);
+    uint8_t head[PCIE_HEAD_KEEP] = {0};
+    const uint64_t kept = ev->u.truncated.body_kept;
+    if (ev->u.truncated.body != NULL) {
+        memcpy(head, ev->u.truncated.body, kept < sizeof head ? (size_t)kept : sizeof head);
+    }
+    rec.seq = pcie_tlp_seq(head);
+    rec.truncated = true;
+    pcie_tlp_bytes(ev->u.truncated.body, kept, ev->u.truncated.symbols, false, &rec);
+    pcie_sink_emit_tlp(sink, ev->start_fs, ev->end_fs, label, wcx_json_end(&j), true, &rec);
 }
 
 static void emit_unmatched_end(pcie_sink *sink, const pcie_event *ev) {

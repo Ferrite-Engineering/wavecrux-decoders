@@ -1,0 +1,7 @@
+[
+{"start_fs":475000000,"end_fs":515000000,"error":false,"fields":{"bytes":"0x070605040302010017161514131211102726252423222120","seq":0,"lcrc_ok":true,"nullified":false,"replay":false,"truncated":false}},
+{"start_fs":825000000,"end_fs":875000000,"error":false,"fields":{"bytes":"0xa7a6a5a4a3a2a1a0b7b6b5b4b3b2b1b0c7c6c5c4c3c2c1c0d7d6d5d4d3d2d1d0","seq":1,"lcrc_ok":true,"nullified":false,"replay":false,"truncated":false}},
+{"start_fs":1205000000,"end_fs":1275000000,"error":false,"fields":{"bytes":"0x78563412efbeadde1100ffeeddccbbaa998877665544332288776655443322118899aabbccddeeff0807060504030201","seq":2,"lcrc_ok":true,"nullified":false,"replay":false,"truncated":false}},
+{"start_fs":1575000000,"end_fs":1615000000,"error":false,"fields":{"bytes":"0xaaaa5555aaaa5555efcdab90785634122143658709badcfe","seq":3,"lcrc_ok":true,"nullified":false,"replay":false,"truncated":false}},
+{"start_fs":1855000000,"end_fs":1895000000,"error":false,"fields":{"bytes":"0xaaaa5555aaaa5555efcdab90785634122143658709badcfe","seq":3,"lcrc_ok":true,"nullified":false,"replay":true,"truncated":false}}
+]

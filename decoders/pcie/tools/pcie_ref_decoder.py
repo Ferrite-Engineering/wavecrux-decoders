@@ -212,10 +212,30 @@ class Lfsr:
 
 
 class Tx:
-    __slots__ = ("start", "end", "label", "err", "fields")
+    __slots__ = ("start", "end", "label", "err", "fields", "rec")
 
-    def __init__(self, start, end, label, err, fields):
+    def __init__(self, start, end, label, err, fields, rec=None):
         self.start, self.end, self.label, self.err, self.fields = start, end, label, err, fields
+        self.rec = rec  # SPEC §14: the `pcie.tlp` record that goes with a TLP, or None
+
+
+# ── SPEC §14: `pcie.tlp` records (docs/streams/pcie.tlp.md) ──────────────────
+# Written from the stream document, field by field: the TLP is what follows
+# the 2-byte sequence number and precedes the 4-byte LCRC (when the packet
+# was ended; a cut one has no LCRC to strip), at most the longest TLP.
+
+TLP_MAX_BYTES = 16 + 4096 + 4   # 4-DW header, 1024 DW of data, ECRC
+
+
+def tlp_rec(body: bytes, ended: bool, lcrc_ok: bool, nullified: bool, replay: bool,
+            truncated: bool) -> dict:
+    b0 = body[0] if len(body) > 0 else 0
+    b1 = body[1] if len(body) > 1 else 0
+    tlp = body[2:-4] if ended else body[2:]
+    if len(tlp) > TLP_MAX_BYTES:
+        tlp, truncated = tlp[:TLP_MAX_BYTES], True
+    return {"bytes": tlp, "seq": ((b0 & 0xF) << 8) | b1, "lcrc_ok": lcrc_ok, "nullified": nullified,
+            "replay": replay, "truncated": truncated}
 
 
 class Pipeline:
@@ -365,9 +385,12 @@ class Pipeline:
     def truncate(self, by: str) -> None:
         a = self.pkt_start[0]
         b = self.pkt[-1][2] if self.pkt else self.pkt_start[1]
+        rec = None
+        if self.kind == "dll" and self.pkt_kind == "tlp":
+            rec = tlp_rec(bytes(x[0] for x in self.pkt), False, False, False, False, True)
         self.emit(Tx(a, b, f"Packet truncated by {by}", True,
                      [("type", "truncated"), ("packet", self.pkt_kind), ("symbols", len(self.pkt)),
-                      ("error", ERROR_TEXT["truncated"])]))
+                      ("error", ERROR_TEXT["truncated"])], rec))
         self.pkt = []
         self.state = "idle"
 
@@ -654,10 +677,13 @@ class Pipeline:
         base = [("seq", seq), ("tlp", name), ("length_dw", length), ("tc", tc), ("td", td),
                 ("ep", ep), ("bytes", len(tlp)), ("lcrc", hx(lcrc))]
         if endsym == EDB:
+            rec = tlp_rec(body, True, lcrc == good, True, False, False)
             if lcrc == bytes(x ^ 0xFF for x in good):
-                return Tx(a, e, f"Nullified TLP seq={seq} {name}", False, [("type", "tlp_nullified")] + base)
+                return Tx(a, e, f"Nullified TLP seq={seq} {name}", False, [("type", "tlp_nullified")] + base,
+                          rec)
             return Tx(a, e, f"TLP ended by EDB seq={seq}", True,
-                      [("type", "tlp_edb"), ("seq", seq), ("bytes", len(tlp)), ("error", ERROR_TEXT["tlp_edb"])])
+                      [("type", "tlp_edb"), ("seq", seq), ("bytes", len(tlp)), ("error", ERROR_TEXT["tlp_edb"])],
+                      rec)
         hdr = 4 if fmt & 1 else 3
         extra_dw = 4 * hdr + (4 if td else 0)
         if fmt & 2:
@@ -690,7 +716,8 @@ class Pipeline:
                 self.next_seq = (seq + 1) % 4096
         if errs:
             extra.append(("error", " ".join(errs)))
-        return Tx(a, e, label, bool(errs), [("type", "tlp")] + base + [("replay", replay)] + extra)
+        return Tx(a, e, label, bool(errs), [("type", "tlp")] + base + [("replay", replay)] + extra,
+                  tlp_rec(body, True, lcrc == good, False, replay, False))
 
     def flush(self) -> None:
         """SPEC §10.6 order: open OS, runs, open packet, stray/X-Z runs."""
@@ -1560,9 +1587,15 @@ class G3Ref:
         elif self.tok_kind in ("dllp", "tlp") and why is not None:
             body_n = len(self.tok) - (2 if self.tok_kind == "dllp" else 4)
             sym = body_n if self.tok_kind == "dllp" else body_n + 2
+            rec = None
+            if self.tok_kind == "tlp" and self.pl.kind == "dll":
+                stp = [b for b, _, _ in self.tok[:4]]
+                body = bytes([stp[2] & 0xF, stp[3]]) + bytes(b for b, _, _ in self.tok[4:])
+                rec = tlp_rec(body, False, False, False, False, True)
             self.out(Tx(self.tok[0][1], self.tok[-1][2], f"Packet truncated by {why}", True,
                         [("type", "truncated"), ("packet", "dllp" if self.tok_kind == "dllp" else "tlp"),
-                         ("symbols", sym), ("error", "The packet ended before the length its token gives.")]))
+                         ("symbols", sym), ("error", "The packet ended before the length its token gives.")],
+                        rec))
         self.tok, self.tok_kind = [], None
 
     def packet(self, edb: bool, end_e: int | None = None) -> None:
@@ -2123,15 +2156,47 @@ def render(fpt: int, txs: list[Tx]) -> str:
         f'"fields":{e}}}' for a, b, c, d, e in rows) + "\n]\n"
 
 
+REC_FIELDS = ("bytes", "seq", "lcrc_ok", "nullified", "replay", "truncated")
+
+
+def render_records(txs: list[Tx]) -> str:
+    """SPEC §14: the records in host order (start, then end, stable), one
+    canonical line each (docs/decoder-conventions.md "Streams"; the form
+    `wcxhost --records` prints): exact femtosecond times, bytes as 0x hex."""
+    rows = []
+    for t in txs:
+        r = t.rec
+        if r is None:
+            continue
+        err = (not r["lcrc_ok"]) or r["nullified"] or r["truncated"]
+        vals = []
+        for k in REC_FIELDS:
+            v = r[k]
+            if isinstance(v, bool):
+                s = "true" if v else "false"
+            elif isinstance(v, bytes):
+                s = '"0x' + v.hex() + '"'
+            else:
+                s = str(v)
+            vals.append(f'"{k}":{s}')
+        rows.append((t.start, t.end, f'{{"start_fs":{t.start},"end_fs":{t.end},'
+                                     f'"error":{"true" if err else "false"},"fields":{{{",".join(vals)}}}}}'))
+    rows.sort(key=lambda row: (row[0], row[1]))   # stable: emission order breaks ties
+    if not rows:
+        return "[\n]\n"
+    return "[\n" + ",\n".join(row[2] for row in rows) + "\n]\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vcd", required=True)
     ap.add_argument("--bindings", required=True)
+    ap.add_argument("--records", action="store_true", help="print the pcie.tlp records (SPEC §14)")
     args = ap.parse_args()
     with open(args.bindings, encoding="utf-8") as f:
         b = json.load(f)
     fpt, txs = decode(args.vcd, b)
-    sys.stdout.write(render(fpt, txs))
+    sys.stdout.write(render_records(txs) if args.records else render(fpt, txs))
     return 0
 
 

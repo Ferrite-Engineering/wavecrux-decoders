@@ -41,6 +41,18 @@
     "\"description\":\"One transaction per run of identical DLLPs (repeated UpdateFC or Ack), " \
     "and per run of identical InitFC1 or InitFC2 P/NP/Cpl triplets, with a count\"}"
 
+// §14: the Data Link Layer decoders' `pcie.tlp` v1 output
+// (docs/streams/pcie.tlp.md); the C table is pcie_tlp_outputs (pcie_sink.c).
+#define MANIFEST_OUTPUTS_TLP                                                                \
+    "\"outputs\":[{\"name\":\"tlp\",\"stream\":\"pcie.tlp\",\"version\":1,\"fields\":["     \
+    "{\"name\":\"bytes\",\"type\":\"bytes\",\"description\":\"The TLP after the Data Link " \
+    "Layer: header, data and ECRC; no sequence number, no LCRC\"},"                         \
+    "{\"name\":\"seq\",\"type\":\"u64\",\"description\":\"Sequence number, 0 to 4095\"},"   \
+    "{\"name\":\"lcrc_ok\",\"type\":\"bool\",\"description\":\"The LCRC matched\"},"        \
+    "{\"name\":\"nullified\",\"type\":\"bool\",\"description\":\"Ended with EDB\"},"        \
+    "{\"name\":\"replay\",\"type\":\"bool\",\"description\":\"A retransmission\"},"         \
+    "{\"name\":\"truncated\",\"type\":\"bool\",\"description\":\"Cut off before its end\"}]}]"
+
 #define MANIFEST_PARAM_SHOW_IDLE                                   \
     "{\"name\":\"show_idle\",\"kind\":\"bool\",\"default\":false," \
     "\"display_name\":\"Show logical idle\","                      \

@@ -43,6 +43,14 @@
 // the first 6 (§8.2). 8 keeps the arithmetic byte-aligned.
 #define PCIE_HEAD_KEEP 8u
 
+// The longest TLP (SPEC.md §13 of the record stream; PCIe Base 2.1 §2.2): a
+// 4-DW header, 1024 DW of data and a 1-DW ECRC.
+#define PCIE_TLP_MAX_BYTES (16u + 4096u + 4u)
+// When a `pcie.tlp` output is requested the framers also keep whole packet
+// bodies, up to the sequence number, the longest TLP and the LCRC; a longer
+// body cannot hold a valid TLP and keeps its first PCIE_BODY_KEEP_MAX bytes.
+#define PCIE_BODY_KEEP_MAX (2u + PCIE_TLP_MAX_BYTES + 4u)
+
 // TS1/TS2 body: symbols 1-15 after COM (protocol-notes.md §2).
 #define PCIE_TS_BODY 15u
 
@@ -149,6 +157,11 @@ typedef struct pcie_packet {
     bool crc_valid;               // SPEC.md §5.5: END-terminated, a DLLP with good CRC-16 or a
                                   // TLP with good LCRC (and a valid length)
     bool gen3;                    // framed at 8.0 GT/s: ended by its length, not END (§13.8)
+    // §14: the body's first `body_kept` bytes (min(length, PCIE_BODY_KEEP_MAX)),
+    // in the framer's buffer, valid during the event only. NULL unless the
+    // framer keeps bodies (pcie_pipeline_keep_bodies).
+    const uint8_t *body;
+    uint64_t body_kept;
 } pcie_packet;
 
 typedef struct pcie_event {
@@ -168,6 +181,8 @@ typedef struct pcie_event {
             bool tlp;
             uint64_t symbols; // body length when truncated
             pcie_trunc_by by;
+            const uint8_t *body; // as pcie_packet.body: the bytes received
+            uint64_t body_kept;
         } truncated;
         struct {
             uint8_t symbol;
@@ -236,10 +251,17 @@ typedef struct pcie_pipeline {
     bool step_disable_scrambling; // completed a TS with Training Control bit 3 set
     uint64_t step_start_fs;       // span of that packet or TS
     uint64_t step_end_fs;
+    // §14: whole packet bodies, when a record stream is requested.
+    uint8_t *body_buf; // PCIE_BODY_KEEP_MAX bytes, owned by the caller; NULL: none
 } pcie_pipeline;
 
 // Prepares a pipeline that descrambles (or not) and reports events to fn(ctx, ev).
 void pcie_pipeline_init(pcie_pipeline *p, bool descramble_on, pcie_event_fn fn, void *ctx);
+
+// §14: keep each packet's body in `buf` (PCIE_BODY_KEEP_MAX bytes, owned by
+// the caller and valid as long as the pipeline is fed) and point packet and
+// truncation events at it. No allocation per packet.
+void pcie_pipeline_keep_bodies(pcie_pipeline *p, uint8_t *buf);
 
 // Feeds one symbol in wire order.
 void pcie_pipeline_symbol(pcie_pipeline *p, const pcie_sym *s);

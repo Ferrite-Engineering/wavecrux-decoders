@@ -43,6 +43,7 @@ typedef struct wcxh_setup {
     const char *bindings_path;
     const wcxh_param_override *params;
     size_t param_count;
+    const char *records_output; // --records: the output whose records are printed
 } wcxh_setup;
 
 typedef struct wcxh_input {
@@ -61,6 +62,9 @@ typedef struct wcxh_input {
     uint64_t *timeline; // ticks, ascending, unique
     size_t timeline_count;
     char *config_json; // what WaveCrux passes to create
+    // ABI 1.4 (--records): the output requested in config_json "outputs".
+    bool records;
+    size_t record_port;
 } wcxh_input;
 
 WCX_NODISCARD bool wcxh_input_build(wcxh_input *in, const wcxh_plugin *p, const wcxh_setup *s,
@@ -109,8 +113,24 @@ typedef struct wcxh_run_opts {
 
 void wcxh_run_opts_default(wcxh_run_opts *o);
 
+// ABI 1.4: one record, as its canonical line (records.c), with its times for
+// host order.
+typedef struct wcxh_rec {
+    uint64_t start_fs;
+    uint64_t end_fs;
+    size_t order; // drain order, for a stable sort
+    char *line;
+} wcxh_rec;
+
+typedef struct wcxh_reclist {
+    wcxh_rec *items;
+    size_t count;
+    size_t cap;
+} wcxh_reclist;
+
 typedef struct wcxh_run {
     wcxh_txlist tx;
+    wcxh_reclist rec; // when the input requests records
     bool created;
     int32_t stop_rc;       // WC_DECODER_OK unless a call failed
     const char *stop_call; // "feed" or "flush"
@@ -152,6 +172,27 @@ WCX_NODISCARD bool wcxh_parse_expected(const char *text, size_t len, wcxh_txlist
 
 // Writes the input as a seed for the shared fuzz driver.
 WCX_NODISCARD bool wcxh_write_fuzz_seed(const wcxh_input *in, const char *path, wcx_error *err);
+
+// ── records (ABI 1.4) ───────────────────────────────────────────────────────
+
+// The canonical line of record `r` of output `port` (malloc'd), or NULL with
+// the broken rule in `why`.
+char *wcxh_record_line(const wcx_manifest *m, size_t port, const WcRecord *r, char *why,
+                       size_t why_cap);
+
+// drain_records with the loader's retry, starting from *slots (kept between
+// calls); every record checked and appended. False with `why` on a breach.
+WCX_NODISCARD bool wcxh_drain_records(const wcx_manifest *m, size_t port, const WcDecoderDef *def,
+                                      WcDecoderHandle h, size_t *slots, wcxh_reclist *out,
+                                      char *why, size_t why_cap);
+
+WCX_NODISCARD bool wcxh_reclist_add(wcxh_reclist *l, uint64_t start_fs, uint64_t end_fs,
+                                    char *line);
+// Host order: by start_fs, then end_fs (unsigned), stable in drain order.
+void wcxh_reclist_sort(wcxh_reclist *l);
+// "[\n" + one line per record joined by ",\n" + "\n]\n" (malloc'd).
+char *wcxh_reclist_format(const wcxh_reclist *l);
+void wcxh_reclist_free(wcxh_reclist *l);
 
 // ── lifecycle ───────────────────────────────────────────────────────────────
 

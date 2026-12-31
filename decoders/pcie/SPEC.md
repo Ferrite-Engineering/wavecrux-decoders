@@ -1518,3 +1518,59 @@ are absent from the next round (§13.7).
 At the end of the trace, in order: the `no_block` runs; the rounds the lanes
 can still make (§13.7); the break; the `not_decoded` run; the X/Z run; then
 §10.6 step 5.
+
+## 14. The `pcie.tlp` record stream (ABI 1.4)
+
+The five Data Link Layer decoders (`ferrite.pcie_dll_w8` to `_w64` and
+`ferrite.pcie_serial_dll`) declare one output for other decoders to read
+(WaveCrux 2.1 and later; an older host ignores it): `tlp`, stream
+`pcie.tlp` version 1, whose fields, error rule and record rules are in
+[`docs/streams/pcie.tlp.md`](../../docs/streams/pcie.tlp.md), normatively.
+The PIPE and serial symbol decoders declare none.
+
+### 14.1 When records are made
+
+Only when the host requests the output (`config_json` `"outputs":
+{"tlp": true}`, which WaveCrux sends when a reader is bound to the row).
+Without it the decoder behaves exactly as without this section and keeps no
+packet bodies.
+
+### 14.2 One record per TLP transaction
+
+A record goes with each of these transactions of §8.2, §10 and §13, at the
+same times, right after it:
+
+| Transaction | `lcrc_ok` | `nullified` | `replay` | `truncated` |
+|---|---|---|---|---|
+| `tlp` | LCRC matched | false | `replay` of the transaction | false |
+| `tlp_nullified` | false (the LCRC is the inverse) | true | false | false |
+| `tlp_edb` | LCRC matched | true | false | false |
+| `truncated` with `packet` `tlp` | false | false | false | true |
+
+`bytes` is the body between the sequence number and the LCRC (for
+`truncated`, everything after the sequence number); a body longer than
+2 + 4116 + 4 symbols gives its first 4116 TLP bytes and `truncated` true.
+`seq` is the 12-bit sequence number from the body's first two bytes, a byte
+not received reading as 0. A `tlp_length` error, a DLLP or anything else
+gives no record.
+
+### 14.3 Scrambling detection
+
+Before the `scrambling` = `auto` lock (§5.5) records wait with their
+transactions in each pipeline's buffer; the winner's come out with its
+transactions at the lock, each after its transaction, and the loser's are
+dropped with its transactions.
+
+### 14.4 Limits
+
+A call produces at most as many records as transactions (§12 and §13 bound
+those); each record's bytes are at most 4116.
+
+### 14.5 Expected records
+
+`tools/generate_records.py` writes `<stem>.records.json` beside every
+Data Link Layer fixture whose transactions the reference decoder
+(`tools/pcie_ref_decoder.py`) reproduces exactly, from that same decode; the
+golden tests `pcie.records.<kind>.<stem>` compare `wcxhost --records tlp`
+with each file, and `pcie.records.reproducible` fails when a file would
+change.
