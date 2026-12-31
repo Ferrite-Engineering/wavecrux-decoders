@@ -10,6 +10,9 @@ plus any staged as intent-to-add (`git add -N`), because a new untracked file
 would otherwise pass every local run and fail only after it is committed.
 
 Usage: check_private_refs.py [repo root]
+
+The root defaults to the repository this script lives in, so the check scans
+the right tree whatever the current directory is.
 """
 
 import pathlib
@@ -36,7 +39,7 @@ def tracked_files(root: pathlib.Path) -> list[pathlib.Path]:
 
 
 def main() -> int:
-    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else SELF.parents[1]).resolve()
     problems = []
     for path in tracked_files(root):
         if path.resolve() == SELF or not path.is_file():
