@@ -117,42 +117,76 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --preset ci-asan --output-on-failure
 
-  fuzz:
-    name: Fuzz (60 s per target; 30 min weekly)
+  fuzz-guard:
+    name: Fuzz targets match the matrix; corpus replays clean
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Every CMake fuzz target is a leg of the fuzz matrix
+        run: python3 tools/check_fuzz_matrix.py
+      - run: sudo apt-get update
+      - run: sudo apt-get install -y clang-18 libclang-rt-18-dev ninja-build
+      - run: cmake --preset fuzz -DCMAKE_C_COMPILER=clang-18
+      - run: cmake --build --preset fuzz
+      - name: Every built fuzz binary is a leg of the fuzz matrix
+        run: python3 tools/check_fuzz_matrix.py --bin-dir build/fuzz/bin
+      - name: Regression corpus replays clean (once, not once per leg)
+        run: ctest --preset fuzz --output-on-failure
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }} (60 s per target; 30 min weekly)
+    runs-on: ubuntu-24.04
+    # 1800 s of fuzzing + apt and a one-target build (about 10 min) + margin.
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        # One leg per shipped or test fuzz target (cmake target fuzz_<NAME>).
+        # tools/check_fuzz_matrix.py fails the build if this list and the
+        # CMake FUZZ_TARGET declarations differ.
+        target: [fuzz_pcie, fuzz_pcie_tlp, fuzz_test_echo]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update
       - run: sudo apt-get install -y clang-18 libclang-rt-18-dev ninja-build
       - run: cmake --preset fuzz -DCMAKE_C_COMPILER=clang-18
-      - run: cmake --build --preset fuzz
-      - name: Regression corpus replays clean
-        run: ctest --preset fuzz --output-on-failure
-      - name: Fuzz every target
+      - run: cmake --build --preset fuzz --target ${{ matrix.target }}
+      - name: Fuzz the target
         env:
           ASAN_OPTIONS: quarantine_size_mb=64:detect_leaks=1
           FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '1800' || '60' }}
+          TARGET: ${{ matrix.target }}
         run: |
-          status=0
-          for target in build/fuzz/bin/fuzz_*; do
-            name=$(basename "$target")
-            corpus="build/fuzz/corpus/$name"
-            mkdir -p "$corpus"
-            seeds=$(find decoders common -path "*/fuzz/corpus" -type d | tr '\n' ' ')
-            echo "::group::$name"
-            "$target" -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=512 -timeout=5 \
-              -artifact_prefix="build/fuzz/$name-" "$corpus" $seeds || status=1
-            echo "::endgroup::"
-          done
-          exit $status
-      - name: Keep any crashing input
-        if: failure()
+          corpus="build/fuzz/corpus/$TARGET"
+          mkdir -p "$corpus"
+          seeds=$(find decoders common -path "*/fuzz/corpus" -type d | tr '\n' ' ')
+          # shellcheck disable=SC2086
+          "build/fuzz/bin/$TARGET" -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=512 -timeout=5 \
+            -artifact_prefix="build/fuzz/$TARGET-" "$corpus" $seeds
+      - name: Keep any crashing input (also when the run is cancelled)
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-crashes
-          path: build/fuzz/fuzz_*-*
+          name: fuzz-crashes-${{ matrix.target }}
+          path: build/fuzz/${{ matrix.target }}-*
           if-no-files-found: ignore
+
+  # The ruleset requires this name; it stays stable while the legs are renamed.
+  fuzz-result:
+    name: Fuzz (60 s per target; 30 min weekly)
+    needs: [fuzz, fuzz-guard]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every leg, the guard and the corpus replay passed
+        env:
+          FUZZ: ${{ needs.fuzz.result }}
+          GUARD: ${{ needs.fuzz-guard.result }}
+        run: |
+          echo "fuzz legs: $FUZZ; fuzz-guard: $GUARD"
+          [ "$FUZZ" = success ] && [ "$GUARD" = success ]
 
   coverage:
     name: Coverage (decoders ≥ 95 % lines, ≥ 90 % branches)

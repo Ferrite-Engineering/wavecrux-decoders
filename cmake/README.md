@@ -49,7 +49,7 @@ What you get (all names derive from `NAME`):
 | `pcie_pipe.records.<generated\|captured>.<stem>` | with `RECORDS_OUTPUT <output>`: `wcxhost --records <output> --check` on each fixture that has a `<stem>.records.json` (ABI 1.4 record streams) |
 | `<...>.<stem>.<view>` | the same three tests for each further view of a VCD, `<stem>.<view>.bindings.json` (see "Fixture conventions") |
 | `pcie_pipe.fuzz.replay` | the fuzz target over `fuzz/corpus/*` and `fuzz/regressions/*`, in every build, on every compiler |
-| `fuzz_pcie_pipe`, `pcie_pipe.fuzz.smoke` | the libFuzzer binary and a 5000-run smoke test (`WCX_FUZZ=ON` only). A test plugin passes `FUZZ_SMOKE_ONLY`: its binary is `smoke_<name>`, which the smoke test runs and CI's timed campaign over `bin/fuzz_*` skips, so campaign time goes to shipped decoders |
+| `fuzz_pcie_pipe`, `pcie_pipe.fuzz.smoke` | the libFuzzer binary and a 5000-run smoke test (`WCX_FUZZ=ON` only). A test plugin passes `FUZZ_SMOKE_ONLY`: its binary is `smoke_<name>`, which the smoke test runs and CI's timed campaign (one matrix leg per `fuzz_*` target) skips, so campaign time goes to shipped decoders |
 
 Fixtures, corpus and regression files are globbed with `CONFIGURE_DEPENDS`:
 adding one needs no CMake edit, only a rebuild.
@@ -266,7 +266,7 @@ cmake --preset asan && cmake --build --preset asan && ctest --preset asan
 cmake --build --preset dev --target format-check tidy cppcheck
 ```
 
-Fuzzing locally (CI: 60 s per pull request, `-rss_limit_mb=512 -timeout=5`):
+Fuzzing locally (CI: 60 s per target per pull request, 30 min weekly, one matrix leg per target, `-rss_limit_mb=512 -timeout=5`; add a new `FUZZ_TARGET`'s `fuzz_<NAME>` to the `target:` list of the `fuzz` job in `.github/workflows/ci.yml`, which `tools/check_fuzz_matrix.py` enforces):
 
 ```
 cmake --preset fuzz && cmake --build --preset fuzz

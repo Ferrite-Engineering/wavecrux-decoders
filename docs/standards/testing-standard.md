@@ -104,7 +104,15 @@ Measured with `llvm-cov` over unit + golden + lifecycle tests (not fuzzing):
   backwards, X/Z everywhere), then `flush` and `destroy`.
 - Seed corpus: the generated fixtures, converted to sample streams.
 - CI runs each target for 60 seconds per pull request under ASan + UBSan with
-  `-rss_limit_mb=512 -timeout=5`; the weekly job runs 30 minutes.
+  `-rss_limit_mb=512 -timeout=5`; the weekly job runs 30 minutes. Each target
+  is its own matrix leg of the `fuzz` job (one failing or cancelled leg never
+  hides the others, and each leg uploads its own `fuzz-crashes-<target>`
+  artifact, also on cancellation). The regression corpus replays once, in the
+  `fuzz-guard` job, which also runs `tools/check_fuzz_matrix.py`: a new
+  `FUZZ_TARGET` that is not added to the matrix fails CI (the guard compares
+  the matrix with the built `fuzz_*` binaries). The `fuzz-result` job, named
+  `Fuzz (60 s per target; 30 min weekly)`, is the required status check: it
+  passes only when every leg and `fuzz-guard` pass.
 - Any crash becomes a regression input under `fuzz/regressions/`, replayed by
   the ordinary test run forever after.
 

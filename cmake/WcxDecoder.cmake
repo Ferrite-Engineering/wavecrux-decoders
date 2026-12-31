@@ -23,7 +23,7 @@
 #   fuzz_<short>       libFuzzer executable (WCX_FUZZ=ON only). With
 #                      FUZZ_SMOKE_ONLY it is named smoke_<short>: ctest's
 #                      fuzz.smoke still runs it, but CI's timed campaign, which
-#                      runs every bin/fuzz_* (each for 60 s, 30 min weekly),
+#                      runs one matrix leg per fuzz_* (each 60 s, 30 min weekly),
 #                      does not. For test plugins, which never ship, so the
 #                      campaign's time goes to shipped decoders.
 #   <short>_fuzz_replay  runs the fuzz target over fuzz/corpus and
