@@ -5,6 +5,7 @@
 # everything but main() so the tests can drive it directly.
 
 add_library(wcxhost_core STATIC
+    src/chain.c
     src/dart.c
     src/input.c
     src/lifecycle.c
@@ -85,3 +86,30 @@ add_test(NAME wcxhost.records.unknown_output
 set_tests_properties(wcxhost.records.unknown_output PROPERTIES
     PASS_REGULAR_EXPRESSION "declares no output named \"nosuch\"")
 wcx_test_environment(wcxhost.records.reports_first_difference wcxhost.records.unknown_output)
+
+# ABI 1.4 --chain (design: a producer, a relay that both reads and produces,
+# and a second relay). The relay keeps at most one undrained record
+# (max_records_per_call 1), so it decodes past its second record only when the
+# host drains it after every feed_record. --slots 0 makes every feed_record
+# ask for more slots once. Expected values: stream_fixtures/README.md.
+set(_wcxh_chains "${WCX_SOURCE_DIR}/common/tests/plugins/stream_fixtures/chains")
+wcx_add_chain_test(wcxhost.chain.relay_three "${_wcxh_chains}/relay_three.chain.json"
+    CHECK "${_wcxh_chains}/relay_three.expected.json" ARGS --slots 0)
+wcx_add_chain_test(wcxhost.chain.relay_three.records "${_wcxh_chains}/relay_three.chain.json"
+    RECORDS relay2 CHECK "${_wcxh_chains}/relay_three.records.json")
+# Chains WaveCrux could not run are usage errors (exit 2), with the reason.
+wcx_add_chain_test(wcxhost.chain.forward_reference "${_wcxh_tests}/chains/forward_reference.chain.json"
+    PASS_REGULAR_EXPRESSION "input in: reads from \"relay2\", which is not an earlier stage")
+wcx_add_chain_test(wcxhost.chain.unbound_input "${_wcxh_tests}/chains/unbound_input.chain.json"
+    PASS_REGULAR_EXPRESSION "stage echo: required input tlp is not bound")
+wcx_add_chain_test(wcxhost.chain.incompatible_stream
+    "${_wcxh_tests}/chains/incompatible_stream.chain.json"
+    PASS_REGULAR_EXPRESSION
+    "cannot read src.count: the output is stream `test.counter` version 1; the input reads `pcie.tlp` version 1")
+add_test(NAME wcxhost.chain.reader_alone
+         COMMAND wcxhost --plugin "$<TARGET_FILE:wcx_stream_echo>" --decoder test.counter_relay
+                 --vcd "${_wcxh_stream}/counter_source_burst_10ps.vcd"
+                 --bindings "${_wcxh_tests}/chains/reader_alone.bindings.json")
+set_tests_properties(wcxhost.chain.reader_alone PROPERTIES
+    PASS_REGULAR_EXPRESSION "reads record streams; run it in a chain")
+wcx_test_environment(wcxhost.chain.reader_alone)

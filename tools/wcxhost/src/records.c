@@ -133,16 +133,60 @@ char *wcxh_record_line(const wcx_manifest *m, size_t port, const WcRecord *r, ch
     return wcxh_sb_take(&sb);
 }
 
-bool wcxh_reclist_add(wcxh_reclist *l, uint64_t start_fs, uint64_t end_fs, char *line) {
-    if (!wcx_buf_reserve((void **)&l->items, &l->cap, sizeof *l->items, l->count + 1u,
-                         SIZE_MAX / sizeof *l->items)) {
+static void free_values(wcxh_value *v, size_t n) {
+    if (v == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        free(v[i].ptr);
+    }
+    free(v);
+}
+
+// A copy of the record's values, bytes and strings with a NUL after them (a
+// reader is promised one after STRING bytes). NULL when out of memory.
+static wcxh_value *copy_values(const WcRecord *r) {
+    wcxh_value *v = calloc(r->value_count > 0 ? r->value_count : 1u, sizeof *v);
+    if (v == NULL) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < r->value_count; i++) {
+        const WcValue *src = &r->values[i];
+        v[i].kind = src->kind;
+        v[i].u64 = src->u64;
+        if (src->kind == WC_VALUE_BYTES || src->kind == WC_VALUE_STRING) {
+            const size_t n = (size_t)src->len; // checked against WCX_MAX_VALUE_BYTES
+            v[i].ptr = malloc(n + 1u);
+            if (v[i].ptr == NULL) {
+                free_values(v, r->value_count);
+                return NULL;
+            }
+            if (n > 0) {
+                memcpy(v[i].ptr, src->ptr, n);
+            }
+            v[i].ptr[n] = 0;
+            v[i].len = n;
+        }
+    }
+    return v;
+}
+
+bool wcxh_reclist_add(wcxh_reclist *l, const WcRecord *src, char *line) {
+    wcxh_value *values = copy_values(src);
+    if (values == NULL || !wcx_buf_reserve((void **)&l->items, &l->cap, sizeof *l->items,
+                                           l->count + 1u, SIZE_MAX / sizeof *l->items)) {
+        free_values(values, src->value_count);
         free(line);
         return false;
     }
     wcxh_rec *r = &l->items[l->count];
-    r->start_fs = start_fs;
-    r->end_fs = end_fs;
+    r->start_fs = src->start_fs;
+    r->end_fs = src->end_fs;
     r->order = l->count;
+    r->port = src->port;
+    r->is_error = (src->flags & WC_RECORD_ERROR) != 0;
+    r->values = values;
+    r->value_count = src->value_count;
     r->line = line;
     l->count++;
     return true;
@@ -154,24 +198,20 @@ void wcxh_reclist_free(wcxh_reclist *l) {
     }
     for (size_t i = 0; i < l->count; i++) {
         free(l->items[i].line);
+        free_values(l->items[i].values, l->items[i].value_count);
     }
     free(l->items);
     memset(l, 0, sizeof *l);
 }
 
-static int cmp_u64(uint64_t a, uint64_t b) {
-    return a < b ? -1 : (a > b ? 1 : 0);
-}
-
-// Host order; `order` (drain order) makes qsort stable.
+// Host order for one producer's records (projectAndSort): `order` (drain
+// order) makes qsort stable.
 static int cmp_rec(const void *pa, const void *pb) {
     const wcxh_rec *a = pa;
     const wcxh_rec *b = pb;
-    int c = cmp_u64(a->start_fs, b->start_fs);
-    if (c == 0) {
-        c = cmp_u64(a->end_fs, b->end_fs);
-    }
-    return c != 0 ? c : cmp_u64((uint64_t)a->order, (uint64_t)b->order);
+    const wcxh_order_key ka = {a->start_fs, a->end_fs, 0, a->order};
+    const wcxh_order_key kb = {b->start_fs, b->end_fs, 0, b->order};
+    return wcxh_compare_host_order(&ka, &kb);
 }
 
 void wcxh_reclist_sort(wcxh_reclist *l) {
@@ -180,18 +220,55 @@ void wcxh_reclist_sort(wcxh_reclist *l) {
     }
 }
 
-char *wcxh_reclist_format(const wcxh_reclist *l) {
+size_t wcxh_reclist_count(const wcxh_reclist *l, size_t port) {
+    size_t n = 0;
+    for (size_t i = 0; i < l->count; i++) {
+        n += port == SIZE_MAX || l->items[i].port == port ? 1u : 0u;
+    }
+    return n;
+}
+
+char *wcxh_reclist_format(const wcxh_reclist *l, size_t port) {
     wcxh_sb sb = {0};
     wcxh_sb_puts(&sb, "[\n");
+    const size_t total = wcxh_reclist_count(l, port);
+    size_t written = 0;
     for (size_t i = 0; i < l->count; i++) {
+        if (port != SIZE_MAX && l->items[i].port != port) {
+            continue;
+        }
+        written++;
         wcxh_sb_puts(&sb, l->items[i].line);
-        wcxh_sb_puts(&sb, i + 1u < l->count ? ",\n" : "\n");
+        wcxh_sb_puts(&sb, written < total ? ",\n" : "\n");
     }
     wcxh_sb_puts(&sb, "]\n");
     return wcxh_sb_take(&sb);
 }
 
-bool wcxh_drain_records(const wcx_manifest *m, size_t port, const WcDecoderDef *def,
+// _copyRecord for each drained record: the port must name an output, and one
+// requested; then the record's own checks.
+static bool take_records(const wcx_manifest *m, const bool *requested, const WcRecord *buf,
+                         size_t count, wcxh_reclist *out, char *why, size_t why_cap) {
+    for (size_t i = 0; i < count; i++) {
+        const uint32_t port = buf[i].port;
+        if (port >= m->output_count || !requested[port]) {
+            WCX_IGNORE(wcx_str_format(
+                why, why_cap, "a record names output %u, which was not requested", (unsigned)port));
+            return false;
+        }
+        char *line = wcxh_record_line(m, port, &buf[i], why, why_cap);
+        if (line == NULL) {
+            return false;
+        }
+        if (!wcxh_reclist_add(out, &buf[i], line)) {
+            WCX_IGNORE(wcx_str_copy(why, why_cap, "out of memory"));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool wcxh_drain_records(const wcx_manifest *m, const bool *requested, const WcDecoderDef *def,
                         WcDecoderHandle h, size_t *slots, wcxh_reclist *out, char *why,
                         size_t why_cap) {
     if (def->streams == NULL || def->streams->drain_records == NULL) {
@@ -227,10 +304,7 @@ bool wcxh_drain_records(const wcx_manifest *m, size_t port, const WcDecoderDef *
             WCX_IGNORE(wcx_str_format(why, why_cap, "drain_records reported %lu in a buffer of %lu",
                                       (unsigned long)count, (unsigned long)*slots));
         }
-        for (size_t i = 0; ok && i < count; i++) {
-            char *line = wcxh_record_line(m, port, &buf[i], why, why_cap);
-            ok = line != NULL && wcxh_reclist_add(out, buf[i].start_fs, buf[i].end_fs, line);
-        }
+        ok = ok && take_records(m, requested, buf, count, out, why, why_cap);
         free(buf);
         return ok;
     }

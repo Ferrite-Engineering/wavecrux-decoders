@@ -47,11 +47,21 @@ What you get (all names derive from `NAME`):
 | `pcie_pipe.golden.<generated\|captured>.<stem>` | `wcxhost --sort --check` on each fixture (order-insensitive, see below) |
 | `pcie_pipe.lifecycle.<generated\|captured>.<stem>` | `wcxhost --lifecycle` on each fixture |
 | `pcie_pipe.records.<generated\|captured>.<stem>` | with `RECORDS_OUTPUT <output>`: `wcxhost --records <output> --check` on each fixture that has a `<stem>.records.json` (ABI 1.4 record streams) |
+| `<...>.<stem>.<view>` | the same three tests for each further view of a VCD, `<stem>.<view>.bindings.json` (see "Fixture conventions") |
 | `pcie_pipe.fuzz.replay` | the fuzz target over `fuzz/corpus/*` and `fuzz/regressions/*`, in every build, on every compiler |
 | `fuzz_pcie_pipe`, `pcie_pipe.fuzz.smoke` | the libFuzzer binary and a 5000-run smoke test (`WCX_FUZZ=ON` only). A test plugin passes `FUZZ_SMOKE_ONLY`: its binary is `smoke_<name>`, which the smoke test runs and CI's timed campaign over `bin/fuzz_*` skips, so campaign time goes to shipped decoders |
 
 Fixtures, corpus and regression files are globbed with `CONFIGURE_DEPENDS`:
 adding one needs no CMake edit, only a rebuild.
+
+`wcx_add_chain_test(<test> <chain file> [RECORDS <stage id>] [CHECK <file>]
+[PASS_REGULAR_EXPRESSION <regex>] [ARGS ...])` (ABI 1.4) runs
+`wcxhost --chain` over a checked-in chain file (see "wcxhost" below). A
+`"plugin"` of `"@<target>@"`, such as `"@wcx_pcie@"`, names a plugin built
+here: the test runs a copy of the file with each replaced by that target's
+path. With `CHECK` the printed transactions (or, with `RECORDS`, that stage's
+records) must equal the file, compared in emission order, which for a reader
+is the host order of its records.
 
 ## Fixture conventions
 
@@ -67,6 +77,11 @@ Every fixture is three files with the same stem, side by side in
 A `.vcd` without both siblings is a configure error. Name stems after what
 they exercise and their timescale, e.g. `tlp_mwr32_zero_delay_1ns`,
 `dllp_ack_nak_10ps`.
+
+A VCD may be read more than one way, such as a link's two directions: each
+further view is `<stem>.<view>.bindings.json` with its own
+`<stem>.<view>.expected.json` (and `<stem>.<view>.records.json`), tested as
+`<...>.<stem>.<view>`.
 
 ### `<stem>.bindings.json`
 
@@ -156,7 +171,38 @@ wcxhost --plugin <lib> [--decoder <id>] --vcd <file> --bindings <file>
         [--records <output>] [--check <expected.json>] [--lifecycle]
         [--fuzz-seed <file>]
 wcxhost --plugin <lib> --list
+wcxhost --chain <file> [--vcd <file>] [--records <stage id>] [--slots N]
+        [--out <file>] [--sort] [--check <expected.json>]
 ```
+
+- `--chain <file>` (ABI 1.4) runs decoders that feed decoders over one VCD,
+  as WaveCrux runs them: one instance at a time over the whole trace, in the
+  file's order; a producer is asked for exactly the outputs a later stage
+  reads; a reader gets each bound input's records in host order, projected
+  to its own fields by name (an optional field the output lacks arrives
+  absent), the inputs merged by the same key with a tie going to the lower
+  input, and a stage that reads and produces is drained after every
+  `feed_record`. A reader whose producer failed gets nothing (WaveCrux shows
+  it failed). It prints the `"print"` stage's transactions (default: the
+  last stage), or with `--records <stage id>` that stage's records. A chain
+  WaveCrux could not run is a usage error (exit 2) naming the reason: an
+  input reading a later or unknown stage, an output the producer does not
+  declare or the input cannot read, a required input left unbound.
+
+  ```json
+  {"vcd": "../generated/link.vcd",
+   "decoders": [
+     {"id": "tx", "plugin": "libwcx_pcie.so", "decoder": "ferrite.pcie_dll_w16",
+      "signal_bindings": {"pclk": "tb.pclk", "data": "tb.TxData", "datak": "tb.TxDataK"}},
+     {"id": "echo", "plugin": "libwcx_stream_echo.so", "decoder": "test.pcie_tlp_echo",
+      "inputs": {"tlp": {"from": "tx", "output": "tlp"}}}],
+   "print": "echo"}
+  ```
+
+  A stage holds what a bindings file holds (`decoder`, `signal_bindings`,
+  `parameters`) plus `id`, `plugin` and, for a reader, `inputs`. Relative
+  `plugin` and `vcd` paths are relative to the chain file; `--vcd` overrides
+  `vcd`. The first stage must read signals (readers take its time base).
 
 - `--records <output>` (ABI 1.4) requests that output in `config_json`
   (`"outputs": {"<output>": true}`, as WaveCrux does when a reader is bound),

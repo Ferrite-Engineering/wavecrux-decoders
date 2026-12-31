@@ -186,8 +186,54 @@ WCX_TEST(reencode_compacts_like_dart) {
     free(s);
 }
 
+// lib/services/decoders/decoder_chain.dart compareU64: a Dart int below zero
+// is a u64 at or above 2^63 and sorts after every non-negative one.
+WCX_TEST(compare_u64_is_unsigned_across_2_63) {
+    const uint64_t top = (uint64_t)1u << 63u; // Dart: the most negative int
+    WCX_CHECK(wcxh_compare_u64(0, 0) == 0);
+    WCX_CHECK(wcxh_compare_u64(1, 2) == -1);
+    WCX_CHECK(wcxh_compare_u64(2, 1) == 1);
+    WCX_CHECK(wcxh_compare_u64((uint64_t)INT64_MAX, top) == -1); // max positive < min negative
+    WCX_CHECK(wcxh_compare_u64(top, (uint64_t)INT64_MAX) == 1);
+    WCX_CHECK(wcxh_compare_u64(UINT64_MAX, top) == 1); // -1 after the most negative int
+    WCX_CHECK(wcxh_compare_u64(0, UINT64_MAX) == -1);
+}
+
+static wcxh_order_key key(uint64_t start, uint64_t end, size_t input, size_t pos) {
+    wcxh_order_key k = {start, end, input, pos};
+    return k;
+}
+
+// decoder_chain.dart mergeInputs and projectAndSort: by startFs, then endFs
+// (unsigned), then the lower input index, then the position in the input.
+WCX_TEST(host_order_merge_rules) {
+    const uint64_t top = (uint64_t)1u << 63u;
+    wcxh_order_key a = key(10, 20, 1, 0);
+    wcxh_order_key b = key(11, 12, 0, 0);
+    WCX_CHECK(wcxh_compare_host_order(&a, &b) == -1); // start first, whatever the input
+    a = key(10, 30, 0, 0);
+    b = key(10, 20, 1, 0);
+    WCX_CHECK(wcxh_compare_host_order(&a, &b) == 1); // then end
+    a = key(10, 20, 1, 0);
+    b = key(10, 20, 0, 5);
+    WCX_CHECK(wcxh_compare_host_order(&a, &b) == 1); // a tie goes to the lower input
+    WCX_CHECK(wcxh_compare_host_order(&b, &a) == -1);
+    a = key(10, 20, 0, 3);
+    b = key(10, 20, 0, 4);
+    WCX_CHECK(wcxh_compare_host_order(&a, &b) == -1); // stable within one input
+    WCX_CHECK(wcxh_compare_host_order(&a, &a) == 0);
+    a = key(top, top, 0, 0);
+    b = key((uint64_t)INT64_MAX, UINT64_MAX, 1, 0);
+    WCX_CHECK(wcxh_compare_host_order(&a, &b) == 1); // start compared unsigned
+    a = key(5, top, 0, 0);
+    b = key(5, (uint64_t)INT64_MAX, 1, 0);
+    WCX_CHECK(wcxh_compare_host_order(&a, &b) == 1); // end compared unsigned
+}
+
 int main(void) {
     wcx_test t = WCX_TEST_INIT;
+    WCX_RUN(&t, compare_u64_is_unsigned_across_2_63);
+    WCX_RUN(&t, host_order_merge_rules);
     WCX_RUN(&t, fs_per_tick);
     WCX_RUN(&t, ticks_to_fs);
     WCX_RUN(&t, fs_to_ticks);

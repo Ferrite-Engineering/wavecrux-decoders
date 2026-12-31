@@ -20,3 +20,27 @@ and `0x0F` (15). Parameters: `burst` 2, `tag` "t1".
   edge (`burst`), each with `value` the captured data, `edge` the edge
   number and `tag` "t1", at the edge time in femtoseconds (50 000, 150 000,
   250 000) to one femtosecond later; in host order, by start then end.
+
+## `chains/relay_three`
+
+`wcxhost --chain` over the same trace (`wcxhost.chain.relay_three*`):
+`src` (`test.counter_source`, `burst` 2, `tag` "t1") feeds `relay`
+(`test.counter_relay`), which feeds `relay2` (`test.counter_relay`). The
+relay adds one to each value and keeps the times, the edge and nothing else,
+so:
+
+- `relay` receives the six records above and produces six with `value`
+  91, 91, 196, 196, 16, 16 (data + 1), `tag` "relay".
+- `relay2` receives those and prints one transaction per record
+  (`.expected.json`): label `in:<value>`, so `in:91` twice, `in:196` twice,
+  `in:16` twice, at ticks 5 to 6, 15 to 16 and 25 to 26 (as above), fields
+  `edge` 1, 2, 3.
+- `relay2`'s records (`.records.json`, `--records relay2`): `value` data + 2
+  (92, 197, 17, each twice), `edge` as above, `tag` "relay", at the source's
+  femtosecond times.
+
+A relay keeps at most one record between drains (`max_records_per_call` 1),
+so the second record of each edge decodes only when the host drains the
+relay after every `feed_record`, as the ABI's call order says; the
+transactions test also runs with `--slots 0`, so every `feed_record` first
+asks for more slots.

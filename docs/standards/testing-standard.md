@@ -78,10 +78,14 @@ between two independent directions is the evidence.
 builds the union of change timestamps across the bound signals, packs values
 two bits per signal bit in manifest order (unbound optional signals omitted),
 converts ticks to femtoseconds on the way in and back on the way out, honours
-`NEED_MORE_SLOTS`, and prints the transactions as JSON. Its own tests pin its
-behaviour to WaveCrux's loader
-(`lib/services/decoders/ffi/ffi_decoder_loader_io.dart` in the open core);
-when the loader changes, the emulator changes in the same week.
+`NEED_MORE_SLOTS`, and prints the transactions as JSON. For ABI 1.4 record
+streams it prints a producer's records (`--records`) and runs decoders that
+feed decoders (`--chain`) in WaveCrux's order: the records of each input in
+host order, inputs merged with a tie to the lower input, a middle stage
+drained after every record. Its own tests pin its behaviour to WaveCrux's
+loader (`lib/services/decoders/ffi/ffi_decoder_loader_io.dart`) and decode
+plan (`lib/services/decoders/decoder_chain.dart`) in the open core; when
+either changes, the emulator changes in the same week.
 
 ## 6. Coverage
 

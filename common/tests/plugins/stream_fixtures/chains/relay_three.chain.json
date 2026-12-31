@@ -1,0 +1,25 @@
+{
+  "vcd": "../generated/counter_source_burst_10ps.vcd",
+  "decoders": [
+    {
+      "id": "src",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.counter_source",
+      "signal_bindings": {"clk": "tb.clk", "data": "tb.data"},
+      "parameters": {"burst": 2, "tag": "t1"}
+    },
+    {
+      "id": "relay",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.counter_relay",
+      "inputs": {"in": {"from": "src", "output": "count"}}
+    },
+    {
+      "id": "relay2",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.counter_relay",
+      "inputs": {"in": {"from": "relay", "output": "out"}}
+    }
+  ],
+  "print": "relay2"
+}

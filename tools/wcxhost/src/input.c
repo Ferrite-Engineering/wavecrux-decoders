@@ -27,13 +27,25 @@ typedef struct bindings_file {
     size_t params;   // object token or WCX_JSON_NONE
 } bindings_file;
 
-static bool read_bindings(bindings_file *b, const char *path, wcx_error *err) {
+// The bindings file, or a --chain entry given in memory. "signal_bindings"
+// is required unless the entry is in memory (a chain's reading decoder has
+// none); a missing one then binds nothing.
+static bool read_bindings(bindings_file *b, const wcxh_setup *s, wcx_error *err) {
     memset(b, 0, sizeof *b);
     wcx_error inner = {{0}};
-    if (!wcx_tool_read_file(path, BINDINGS_MAX_BYTES, &b->text, &b->len, err)) {
-        return false;
+    const bool in_memory = s->bindings_text != NULL;
+    const char *path = in_memory ? s->bindings_name : s->bindings_path;
+    // In memory, the document borrows the caller's text (it outlives `b`).
+    const char *src = s->bindings_text;
+    size_t len = s->bindings_len;
+    if (!in_memory) {
+        if (!wcx_tool_read_file(path, BINDINGS_MAX_BYTES, &b->text, &b->len, err)) {
+            return false;
+        }
+        src = b->text;
+        len = b->len;
     }
-    if (!wcx_jdoc_parse(&b->doc, b->text, b->len, 1000000u, &inner) ||
+    if (!wcx_jdoc_parse(&b->doc, src, len, 1000000u, &inner) ||
         b->doc.toks[0].type != WCX_JT_OBJECT) {
         wcx_error_set(err, "%s: not a JSON object (%s)", path, inner.msg);
         return false;
@@ -43,13 +55,17 @@ static bool read_bindings(bindings_file *b, const char *path, wcx_error *err) {
     b->bindings = wcx_jdoc_member(d, 0, "signal_bindings");
     b->params = wcx_jdoc_member(d, 0, "parameters");
     if ((b->decoder != WCX_JSON_NONE && d->toks[b->decoder].type != WCX_JT_STRING) ||
-        b->bindings == WCX_JSON_NONE || d->toks[b->bindings].type != WCX_JT_OBJECT ||
+        (b->bindings == WCX_JSON_NONE && !in_memory) ||
+        (b->bindings != WCX_JSON_NONE && d->toks[b->bindings].type != WCX_JT_OBJECT) ||
         (b->params != WCX_JSON_NONE && d->toks[b->params].type != WCX_JT_OBJECT)) {
         wcx_error_set(err,
                       "%s must be {\"decoder\"?: string, \"signal_bindings\": {name: path}, "
                       "\"parameters\"?: {name: value}}",
                       path);
         return false;
+    }
+    if (b->bindings == WCX_JSON_NONE) {
+        return true;
     }
     size_t k = b->bindings + 1u;
     for (uint32_t i = 0; i < d->toks[b->bindings].size; i++) {
@@ -107,7 +123,8 @@ static bool resolve_bindings(wcxh_input *in, const bindings_file *b, size_t *var
     const wcx_jdoc *d = &b->doc;
     size_t paths[WCX_MAX_SIGNALS] = {0};
     size_t k = b->bindings + 1u;
-    for (uint32_t i = 0; i < d->toks[b->bindings].size; i++, k = d->toks[k + 1u].next) {
+    const uint32_t nb = b->bindings != WCX_JSON_NONE ? d->toks[b->bindings].size : 0u;
+    for (uint32_t i = 0; i < nb; i++, k = d->toks[k + 1u].next) {
         char name[NAME_CAP] = {0};
         WCX_IGNORE(wcx_jdoc_string(d, k, name, sizeof name, NULL));
         const size_t sig = wcx_manifest_find_signal(&in->manifest, name);
@@ -293,13 +310,59 @@ static bool load_vcd(wcxh_input *in, const wcxh_setup *s, wcx_error *err) {
     return true;
 }
 
+// A reading decoder (ABI 1.4): parameters only. No signals, no VCD, no
+// timeline; the chain gives the time base.
+static bool build_reader(wcxh_input *in, const wcxh_setup *s, const bindings_file *b,
+                         wcx_error *err) {
+    in->reader = true;
+    if (b->bindings != WCX_JSON_NONE && b->doc.toks[b->bindings].size > 0) {
+        wcx_error_set(err, "decoder \"%s\" reads record streams and takes no signal_bindings",
+                      in->def->id);
+        return false;
+    }
+    if (s->fs_per_tick == 0) {
+        wcx_error_set(err,
+                      "decoder \"%s\" reads record streams; run it in a chain (--chain) after "
+                      "the decoder that produces them",
+                      in->def->id);
+        return false;
+    }
+    if (s->records_output != NULL) {
+        wcx_error_set(err, "--records with a reading decoder needs --chain");
+        return false;
+    }
+    in->fs_per_tick = s->fs_per_tick;
+    in->record_port = SIZE_MAX;
+    if (!build_params(in, s, b, err)) {
+        return false;
+    }
+    in->config_json = wcxh_build_config(in, NULL);
+    if (in->config_json == NULL) {
+        wcx_error_set(err, "out of memory");
+        return false;
+    }
+    return true;
+}
+
 bool wcxh_input_build(wcxh_input *in, const wcxh_plugin *p, const wcxh_setup *s, wcx_error *err) {
     memset(in, 0, sizeof *in);
     bindings_file b;
+    if (!read_bindings(&b, s, err) || !pick_decoder(in, p, s, &b, err)) {
+        free_bindings(&b);
+        return false;
+    }
+    if (in->manifest.input_count > 0) {
+        const bool built = build_reader(in, s, &b, err);
+        free_bindings(&b);
+        return built;
+    }
     size_t vars[WCX_MAX_SIGNALS] = {0};
     size_t nvars = 0;
-    bool ok = read_bindings(&b, s->bindings_path, err) && pick_decoder(in, p, s, &b, err) &&
-              load_vcd(in, s, err) && resolve_bindings(in, &b, vars, &nvars, err);
+    bool ok =
+        s->vcd_path != NULL && load_vcd(in, s, err) && resolve_bindings(in, &b, vars, &nvars, err);
+    if (s->vcd_path == NULL) {
+        wcx_error_set(err, "decoder \"%s\" needs a VCD", in->def->id);
+    }
     if (ok) {
         wcx_error inner = {{0}};
         ok = wcxh_vcd_parse_body(&in->vcd, vars, nvars, &inner);
@@ -321,11 +384,10 @@ bool wcxh_input_build(wcxh_input *in, const wcxh_plugin *p, const wcxh_setup *s,
     }
     in->fs_per_tick =
         wcxh_fs_per_tick(in->vcd.has_timescale, in->vcd.ts_factor, in->vcd.ts_exponent);
+    in->record_port = SIZE_MAX;
     if (s->records_output != NULL) {
         // ABI 1.4: the host requests an output only when a reader is bound;
         // --records plays that reader.
-        in->records = true;
-        in->record_port = SIZE_MAX;
         for (size_t i = 0; i < in->manifest.output_count; i++) {
             if (wcx_jdoc_string_equals(&in->manifest.doc, in->manifest.outputs[i].name,
                                        s->records_output)) {
@@ -337,6 +399,8 @@ bool wcxh_input_build(wcxh_input *in, const wcxh_plugin *p, const wcxh_setup *s,
                           s->records_output);
             return false;
         }
+        in->out_req[in->record_port] = true;
+        in->records = true;
     }
     in->config_json = wcxh_build_config(in, NULL);
     if (in->config_json == NULL) {
@@ -392,17 +456,53 @@ char *wcxh_build_config(const wcxh_input *in, const wcxh_config_variant *v) {
     put_object(&sb, in, true, v);
     wcxh_sb_puts(&sb, ",\"options\":");
     put_object(&sb, in, true, v);
+    const wcx_manifest *m = &in->manifest;
     if (in->records) {
-        // ABI 1.4 _serializeConfig: {"outputs": {"<output>": true}}.
-        char name[NAME_CAP] = {0};
-        WCX_IGNORE(wcx_manifest_text(&in->manifest, in->manifest.outputs[in->record_port].name,
-                                     name, sizeof name));
+        // ABI 1.4 _serializeConfig: "outputs": {"<output>": true, ...}, the
+        // requested outputs in manifest order (_declaredOutputs).
         wcxh_sb_puts(&sb, ",\"outputs\":{");
-        wcxh_dart_string(&sb, name, strlen(name));
-        wcxh_sb_puts(&sb, ":true}");
+        bool first = true;
+        for (size_t i = 0; i < m->output_count; i++) {
+            if (!in->out_req[i]) {
+                continue;
+            }
+            char name[NAME_CAP] = {0};
+            WCX_IGNORE(wcx_manifest_text(m, m->outputs[i].name, name, sizeof name));
+            wcxh_sb_puts(&sb, first ? "" : ",");
+            first = false;
+            wcxh_dart_string(&sb, name, strlen(name));
+            wcxh_sb_puts(&sb, ":true");
+        }
+        wcxh_sb_putc(&sb, '}');
+    }
+    if (in->reader) {
+        // decodeRecords: "inputs": {"<input>": <bound>, ...} in manifest order.
+        wcxh_sb_puts(&sb, ",\"inputs\":{");
+        for (size_t i = 0; i < m->input_count; i++) {
+            char name[NAME_CAP] = {0};
+            WCX_IGNORE(wcx_manifest_text(m, m->inputs[i].name, name, sizeof name));
+            wcxh_sb_puts(&sb, i > 0 ? "," : "");
+            wcxh_dart_string(&sb, name, strlen(name));
+            wcxh_sb_puts(&sb, in->in_bound[i] ? ":true" : ":false");
+        }
+        wcxh_sb_putc(&sb, '}');
     }
     wcxh_sb_putc(&sb, '}');
     return wcxh_sb_take(&sb);
+}
+
+bool wcxh_input_refresh_config(wcxh_input *in) {
+    in->records = false;
+    for (size_t i = 0; i < in->manifest.output_count; i++) {
+        in->records = in->records || in->out_req[i];
+    }
+    char *config = wcxh_build_config(in, NULL);
+    if (config == NULL) {
+        return false;
+    }
+    free(in->config_json);
+    in->config_json = config;
+    return true;
 }
 
 void wcxh_input_free(wcxh_input *in) {

@@ -162,11 +162,25 @@ function(wcx_add_decoder)
             file(GLOB _records_files CONFIGURE_DEPENDS "${fixtures}/${kind}/*.records.json")
             list(SORT vcds)
             foreach(vcd IN LISTS vcds)
-                wcx_add_fixture_tests(${short} ${lib} ${ARG_ID} ${kind} "${vcd}")
-                if(ARG_RECORDS_OUTPUT)
-                    wcx_add_records_test(${short} ${lib} ${ARG_ID} ${kind} "${vcd}"
-                                         ${ARG_RECORDS_OUTPUT})
-                endif()
+                # The fixture's own bindings, then each <stem>.<variant>.bindings.json
+                # (another view of the same VCD, e.g. a link's other direction).
+                get_filename_component(_dir "${vcd}" DIRECTORY)
+                get_filename_component(_stem "${vcd}" NAME_WLE)
+                file(GLOB _variants CONFIGURE_DEPENDS "${_dir}/${_stem}.*.bindings.json")
+                list(SORT _variants)
+                set(_names "")
+                foreach(_vb IN LISTS _variants)
+                    get_filename_component(_vname "${_vb}" NAME)
+                    string(REGEX REPLACE "^${_stem}\\.(.+)\\.bindings\\.json$" "\\1" _v "${_vname}")
+                    list(APPEND _names "${_v}")
+                endforeach()
+                foreach(_v IN ITEMS "" ${_names})
+                    wcx_add_fixture_tests(${short} ${lib} ${ARG_ID} ${kind} "${vcd}" ${_v})
+                    if(ARG_RECORDS_OUTPUT)
+                        wcx_add_records_test(${short} ${lib} ${ARG_ID} ${kind} "${vcd}"
+                                             ${ARG_RECORDS_OUTPUT} ${_v})
+                    endif()
+                endforeach()
             endforeach()
         endforeach()
     endif()
@@ -211,16 +225,22 @@ function(wcx_add_decoder)
     endif()
 endfunction()
 
-# wcx_add_fixture_tests(<short> <lib target> <decoder id> <kind> <vcd>)
+# wcx_add_fixture_tests(<short> <lib target> <decoder id> <kind> <vcd> [<variant>])
 #
 # One golden and one lifecycle test for a fixture. The fixture's siblings
-# <stem>.bindings.json and <stem>.expected.json must exist. The golden test
+# <stem>.bindings.json and <stem>.expected.json must exist; with <variant>,
+# <stem>.<variant>.bindings.json and <stem>.<variant>.expected.json, and the
+# tests are named <...>.<stem>.<variant>. The golden test
 # compares in canonical order (wcxhost --sort): an expected file lists the
 # transactions, not the order a decoder emits overlapping ones in. The
 # lifecycle test compares the plugin against itself and keeps emission order.
 function(wcx_add_fixture_tests short lib id kind vcd)
     get_filename_component(dir "${vcd}" DIRECTORY)
-    get_filename_component(stem "${vcd}" NAME_WLE)
+    get_filename_component(file_stem "${vcd}" NAME_WLE)
+    set(stem "${file_stem}")
+    if(ARGN)
+        set(stem "${file_stem}.${ARGN}")
+    endif()
     set(bindings "${dir}/${stem}.bindings.json")
     set(expected "${dir}/${stem}.expected.json")
     foreach(f IN ITEMS "${bindings}" "${expected}")
@@ -237,14 +257,64 @@ function(wcx_add_fixture_tests short lib id kind vcd)
     wcx_test_environment(${short}.golden.${kind}.${stem} ${short}.lifecycle.${kind}.${stem})
 endfunction()
 
-# wcx_add_records_test(<short> <lib target> <decoder id> <kind> <vcd> <output>)
+# wcx_add_chain_test(<test name> <chain file> [RECORDS <stage id>] [CHECK <file>]
+#                    [PASS_REGULAR_EXPRESSION <regex>] [ARGS <wcxhost args...>])
+#
+# ABI 1.4: `wcxhost --chain` over a checked-in chain file (wcxhost's chain.c
+# has the format). In the file, a "plugin" of "@<target>@" (for example
+# "@wcx_pcie@") names a plugin built here; the test runs a copy of the file
+# with each replaced by that target's path. The file's "vcd" is relative to
+# the file. With CHECK the printed transactions (or, with RECORDS, that
+# stage's records) must equal the file, in emission order; with
+# PASS_REGULAR_EXPRESSION the output must match it (for refused chains).
+function(wcx_add_chain_test name chain)
+    cmake_parse_arguments(ARG "" "RECORDS;CHECK;PASS_REGULAR_EXPRESSION" "ARGS" ${ARGN})
+    get_filename_component(chain "${chain}" ABSOLUTE)
+    get_filename_component(chain_dir "${chain}" DIRECTORY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${chain}")
+    file(READ "${chain}" text)
+    string(REGEX MATCHALL "\"@[a-z][a-z0-9_]*@\"" refs "${text}")
+    list(REMOVE_DUPLICATES refs)
+    foreach(ref IN LISTS refs)
+        string(REGEX REPLACE "^\"@(.*)@\"$" "\\1" target "${ref}")
+        string(REPLACE "${ref}" "\"$<TARGET_FILE:${target}>\"" text "${text}")
+    endforeach()
+    set(args "")
+    string(JSON vcd ERROR_VARIABLE no_vcd GET "${text}" vcd)
+    if(NOT no_vcd)
+        get_filename_component(vcd "${vcd}" ABSOLUTE BASE_DIR "${chain_dir}")
+        list(APPEND args --vcd "${vcd}")
+    endif()
+    if(ARG_RECORDS)
+        list(APPEND args --records "${ARG_RECORDS}")
+    endif()
+    if(ARG_CHECK)
+        list(APPEND args --check "${ARG_CHECK}")
+    endif()
+    list(APPEND args ${ARG_ARGS})
+    set(built "${CMAKE_CURRENT_BINARY_DIR}/chains/${name}-$<CONFIG>.chain.json")
+    file(GENERATE OUTPUT "${built}" CONTENT "${text}")
+    add_test(NAME ${name} COMMAND wcxhost --chain "${built}" ${args})
+    if(ARG_PASS_REGULAR_EXPRESSION)
+        set_tests_properties(${name} PROPERTIES
+            PASS_REGULAR_EXPRESSION "${ARG_PASS_REGULAR_EXPRESSION}")
+    endif()
+    wcx_test_environment(${name})
+endfunction()
+
+# wcx_add_records_test(<short> <lib target> <decoder id> <kind> <vcd> <output> [<variant>])
 #
 # ABI 1.4: when the fixture has a sibling <stem>.records.json (the records of
 # <output>, from a source other than the plugin), `wcxhost --records <output>`
 # must print exactly it: records in host order with exact femtosecond times.
+# With <variant>, <stem>.<variant>.records.json and its bindings.
 function(wcx_add_records_test short lib id kind vcd output)
     get_filename_component(dir "${vcd}" DIRECTORY)
-    get_filename_component(stem "${vcd}" NAME_WLE)
+    get_filename_component(file_stem "${vcd}" NAME_WLE)
+    set(stem "${file_stem}")
+    if(ARGN)
+        set(stem "${file_stem}.${ARGN}")
+    endif()
     set(records "${dir}/${stem}.records.json")
     if(NOT EXISTS "${records}")
         return()

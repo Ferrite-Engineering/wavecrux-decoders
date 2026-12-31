@@ -60,6 +60,26 @@ void wcxh_dart_string(wcxh_sb *sb, const char *s, size_t n);
 // reproduce; the raw text is written instead).
 bool wcxh_dart_reencode(wcxh_sb *sb, const wcx_jdoc *doc, size_t tok);
 
+// compareU64 (lib/services/decoders/decoder_chain.dart): unsigned 64-bit
+// order. A Dart int below zero is a u64 at or above 2^63 and sorts after
+// every non-negative one. Returns -1, 0 or 1.
+int wcxh_compare_u64(uint64_t a, uint64_t b);
+
+// One record's place in host order (decoder_chain.dart projectAndSort and
+// mergeInputs; the ABI header's "Host order"): by start_fs, then end_fs,
+// both unsigned; then the input's manifest index, so a tie goes to the lower
+// input; then the record's position in its own input's list (drain order for
+// one producer's records), which keeps the order stable.
+typedef struct wcxh_order_key {
+    uint64_t start_fs;
+    uint64_t end_fs;
+    size_t input;
+    size_t pos;
+} wcxh_order_key;
+
+// -1, 0 or 1. Zero only for equal keys.
+int wcxh_compare_host_order(const wcxh_order_key *a, const wcxh_order_key *b);
+
 // Flags from wcxh_dart_fields.
 #define WCXH_FIELDS_NOT_JSON  0x1u // not JSON or not an object: shown as {}
 #define WCXH_FIELDS_INEXACT   0x2u // a value Dart would render differently

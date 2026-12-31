@@ -89,6 +89,43 @@ tools/wcxhost --plugin ./libwcx_pcie.so --vcd tb.vcd --bindings tb.bindings.json
 One line per record, in time order, with exact femtosecond times and the
 TLP bytes in hex. `--check` compares with a saved list the same way.
 
-The complete option list (`--lifecycle`, `--slots`, `--fuzz-seed`, `--records`) and the
+## Decoders feeding decoders
+
+`--chain <file>` runs several decoders over one VCD the way WaveCrux 2.1 runs
+a decoder that reads another's records: a TLP decoder bound to the TX and RX
+Data Link Layer decoders of one link, for example. The chain file lists the
+decoders in order, producers before the decoders that read them; each entry
+holds what a bindings file holds, plus an `id`, the `plugin` library and, for
+a decoder that reads records, its `inputs`:
+
+```json
+{
+  "vcd": "tb.vcd",
+  "decoders": [
+    {"id": "tx", "plugin": "./libwcx_pcie.so", "decoder": "ferrite.pcie_dll_w16",
+     "signal_bindings": {"pclk": "tb.pclk", "data": "tb.TxData", "datak": "tb.TxDataK"}},
+    {"id": "rx", "plugin": "./libwcx_pcie.so", "decoder": "ferrite.pcie_dll_w16",
+     "signal_bindings": {"pclk": "tb.pclk", "data": "tb.RxData", "datak": "tb.RxDataK"}},
+    {"id": "tlps", "plugin": "./libmy_tlp_decoder.so", "decoder": "my.tlp",
+     "inputs": {"tlp": {"from": "tx", "output": "tlp"},
+                "peer": {"from": "rx", "output": "tlp"}}}
+  ],
+  "print": "tlps"
+}
+```
+
+```
+tools/wcxhost --chain chain.json --sort
+tools/wcxhost --chain chain.json --records tx
+```
+
+It prints the `print` decoder's transactions (the last decoder's when there
+is no `print`), or with `--records <id>` that decoder's records; `--check`
+and `--out` work as above. Paths in the file are relative to it, and `--vcd`
+overrides its `vcd`. A chain WaveCrux could not run, such as an input that
+reads a decoder listed after it or a stream the input cannot read, stops with
+exit status 2 and says why.
+
+The complete option list (`--lifecycle`, `--slots`, `--fuzz-seed`, `--records`, `--chain`) and the
 exact file formats are in the repository's
 [build system notes](https://github.com/Ferrite-Engineering/wavecrux-decoders/blob/main/cmake/README.md#wcxhost).

@@ -1,0 +1,17 @@
+{
+  "vcd": "../../../../common/tests/plugins/stream_fixtures/generated/counter_source_burst_10ps.vcd",
+  "decoders": [
+    {
+      "id": "src",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.counter_source",
+      "signal_bindings": {"clk": "tb.clk", "data": "tb.data"}
+    },
+    {
+      "id": "echo",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.pcie_tlp_echo",
+      "inputs": {}
+    }
+  ]
+}

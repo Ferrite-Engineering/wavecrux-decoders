@@ -1,0 +1,4 @@
+{
+  "decoder": "test.counter_relay",
+  "signal_bindings": {}
+}

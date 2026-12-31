@@ -13,7 +13,10 @@
 //                loader's NEED_MORE_SLOTS handling and string copying
 //                (_drainTransactions);
 //   output.c     canonical JSON output, expected-file parsing, fuzz seeds;
-//   lifecycle.c  the --lifecycle contract checks.
+//   lifecycle.c  the --lifecycle contract checks;
+//   records.c    ABI 1.4 records: drain_records, the checks, canonical lines;
+//   chain.c      ABI 1.4 --chain: decoders feeding decoders, as decodeAll
+//                runs a decode plan (lib/services/decoders/decoder_chain.dart).
 
 #ifndef WCXH_HOST_H
 #define WCXH_HOST_H
@@ -39,11 +42,19 @@ typedef struct wcxh_param_override {
 
 typedef struct wcxh_setup {
     const char *decoder_id; // --decoder; the bindings file's "decoder" wins
-    const char *vcd_path;
+    const char *vcd_path;   // ignored for a reading decoder
     const char *bindings_path;
+    // Instead of bindings_path: a bindings object in memory (a --chain entry),
+    // named in messages by bindings_name.
+    const char *bindings_text;
+    size_t bindings_len;
+    const char *bindings_name;
     const wcxh_param_override *params;
     size_t param_count;
     const char *records_output; // --records: the output whose records are printed
+    // A reading decoder (--chain only): the time base of the chain's VCD;
+    // zero outside a chain, where a reading decoder is refused.
+    uint64_t fs_per_tick;
 } wcxh_setup;
 
 typedef struct wcxh_input {
@@ -62,13 +73,24 @@ typedef struct wcxh_input {
     uint64_t *timeline; // ticks, ascending, unique
     size_t timeline_count;
     char *config_json; // what WaveCrux passes to create
-    // ABI 1.4 (--records): the output requested in config_json "outputs".
+    // ABI 1.4: the outputs requested in config_json "outputs" (drained after
+    // every call), whether any is, and the one --records prints.
+    bool out_req[WCX_MAX_STREAM_PORTS];
     bool records;
-    size_t record_port;
+    size_t record_port; // SIZE_MAX: none printed
+    // ABI 1.4: a reading decoder (it declares inputs; --chain only). It has no
+    // signals and no timeline; config_json "inputs" says which are bound.
+    bool reader;
+    bool in_bound[WCX_MAX_STREAM_PORTS];
 } wcxh_input;
 
+// A producer reads the VCD; a decoder that declares inputs is a reader and
+// needs s->fs_per_tick (it runs only in a chain).
 WCX_NODISCARD bool wcxh_input_build(wcxh_input *in, const wcxh_plugin *p, const wcxh_setup *s,
                                     wcx_error *err);
+// Rebuilds config_json after out_req or in_bound changed; false when out of
+// memory.
+WCX_NODISCARD bool wcxh_input_refresh_config(wcxh_input *in);
 void wcxh_input_free(wcxh_input *in);
 
 // A variation of the configuration, for the lifecycle tests.
@@ -113,12 +135,24 @@ typedef struct wcxh_run_opts {
 
 void wcxh_run_opts_default(wcxh_run_opts *o);
 
-// ABI 1.4: one record, as its canonical line (records.c), with its times for
-// host order.
+// ABI 1.4: one value of a record, copied out of the plugin.
+typedef struct wcxh_value {
+    uint32_t kind; // WC_VALUE_*
+    uint64_t u64;  // U64, I64, BOOL
+    uint8_t *ptr;  // BYTES, STRING: a copy with a NUL after it (malloc'd); NULL otherwise
+    size_t len;
+} wcxh_value;
+
+// ABI 1.4: one record, with its times for host order, its values (for a
+// reader in a chain) and its canonical line (records.c).
 typedef struct wcxh_rec {
     uint64_t start_fs;
     uint64_t end_fs;
     size_t order; // drain order, for a stable sort
+    uint32_t port;
+    bool is_error;
+    wcxh_value *values; // the output's fields, in its declared order
+    size_t value_count;
     char *line;
 } wcxh_rec;
 
@@ -143,6 +177,43 @@ typedef struct wcxh_run {
 } wcxh_run;
 
 void wcxh_run_decode(const wcxh_input *in, const wcxh_run_opts *o, wcxh_run *r);
+
+// ABI 1.4: the records a reading decoder is fed, already in host order
+// (values in the INPUT's field order, port = the input's index); the memory
+// belongs to the caller.
+typedef struct wcxh_feed {
+    const WcRecord *records;
+    size_t count;
+} wcxh_feed;
+
+// A reading decoder's run (the loader's decodeRecords): create; for each
+// record feed_record with the NEED_MORE_SLOTS retry, then drain_records when
+// an output is requested; flush and drain; destroy.
+void wcxh_run_records(const wcxh_input *in, const wcxh_feed *feed, const wcxh_run_opts *o,
+                      wcxh_run *r);
+
+// ── chain (ABI 1.4, --chain <file>; chain.c) ────────────────────────────────
+
+typedef struct wcxh_chain_opts {
+    const char *chain_path;
+    const char *vcd_path;
+    const char *records_stage; // --records <id>: print that stage's records
+    size_t slots;              // --slots, for every stage
+} wcxh_chain_opts;
+
+typedef struct wcxh_chain_out {
+    wcxh_run run; // the printed stage's run
+    bool records; // print its records (of record_port) instead of its transactions
+    size_t record_port;
+    unsigned violations; // ABI contract violations, every stage together
+} wcxh_chain_out;
+
+// Runs every stage of the chain over the VCD, in the chain file's order, as
+// WaveCrux's decodeAll runs a decode plan; fills `out` with the printed
+// stage. Notes and violations go to stderr. True on success; false with
+// `err` for bad usage or input (exit 2).
+WCX_NODISCARD bool wcxh_chain_run(const wcxh_chain_opts *o, wcxh_chain_out *out, wcx_error *err);
+void wcxh_chain_out_free(wcxh_chain_out *out);
 
 // Two instances fed alternately, sample by sample (no shared state allowed).
 void wcxh_run_pair(const wcxh_input *in, const wcxh_run_opts *o, wcxh_run *a, wcxh_run *b);
@@ -181,17 +252,22 @@ char *wcxh_record_line(const wcx_manifest *m, size_t port, const WcRecord *r, ch
                        size_t why_cap);
 
 // drain_records with the loader's retry, starting from *slots (kept between
-// calls); every record checked and appended. False with `why` on a breach.
-WCX_NODISCARD bool wcxh_drain_records(const wcx_manifest *m, size_t port, const WcDecoderDef *def,
-                                      WcDecoderHandle h, size_t *slots, wcxh_reclist *out,
-                                      char *why, size_t why_cap);
+// calls); every record checked (its port must be one of the `requested`
+// outputs, an array of m->output_count flags) and appended with a copy of its
+// values. False with `why` on a breach.
+WCX_NODISCARD bool wcxh_drain_records(const wcx_manifest *m, const bool *requested,
+                                      const WcDecoderDef *def, WcDecoderHandle h, size_t *slots,
+                                      wcxh_reclist *out, char *why, size_t why_cap);
 
-WCX_NODISCARD bool wcxh_reclist_add(wcxh_reclist *l, uint64_t start_fs, uint64_t end_fs,
-                                    char *line);
+// Appends `r` (already checked) with a copy of its values; takes `line`.
+WCX_NODISCARD bool wcxh_reclist_add(wcxh_reclist *l, const WcRecord *src, char *line);
 // Host order: by start_fs, then end_fs (unsigned), stable in drain order.
 void wcxh_reclist_sort(wcxh_reclist *l);
-// "[\n" + one line per record joined by ",\n" + "\n]\n" (malloc'd).
-char *wcxh_reclist_format(const wcxh_reclist *l);
+// "[\n" + one line per record of output `port` (SIZE_MAX: every record)
+// joined by ",\n" + "\n]\n" (malloc'd).
+char *wcxh_reclist_format(const wcxh_reclist *l, size_t port);
+// The number of records of output `port`.
+size_t wcxh_reclist_count(const wcxh_reclist *l, size_t port);
 void wcxh_reclist_free(wcxh_reclist *l);
 
 // ── lifecycle ───────────────────────────────────────────────────────────────

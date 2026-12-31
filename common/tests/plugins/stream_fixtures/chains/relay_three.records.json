@@ -1,0 +1,8 @@
+[
+{"start_fs":50000,"end_fs":50001,"error":false,"fields":{"value":92,"edge":1,"tag":"relay"}},
+{"start_fs":50000,"end_fs":50001,"error":false,"fields":{"value":92,"edge":1,"tag":"relay"}},
+{"start_fs":150000,"end_fs":150001,"error":false,"fields":{"value":197,"edge":2,"tag":"relay"}},
+{"start_fs":150000,"end_fs":150001,"error":false,"fields":{"value":197,"edge":2,"tag":"relay"}},
+{"start_fs":250000,"end_fs":250001,"error":false,"fields":{"value":17,"edge":3,"tag":"relay"}},
+{"start_fs":250000,"end_fs":250001,"error":false,"fields":{"value":17,"edge":3,"tag":"relay"}}
+]

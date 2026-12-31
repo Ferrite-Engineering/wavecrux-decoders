@@ -152,10 +152,23 @@ static bool copy_transactions(session *s, size_t count, const char *call) {
     return true;
 }
 
-// One feed (sample != NULL) or flush with the loader's retry loop
-// (feed: lines 1036-1069; flush: lines 1073-1106).
-static void call_plugin(session *s, const WcSample *sample) {
-    const char *name = sample != NULL ? "feed" : "flush";
+// One call with its transactions: feed (sample != NULL), feed_record (ABI
+// 1.4, record != NULL; retried with the same record) or flush.
+static int32_t invoke(session *s, const WcSample *sample, const WcRecord *record, size_t *count) {
+    if (sample != NULL) {
+        return s->in->def->feed(s->handle, sample, s->tx_buf, count);
+    }
+    if (record != NULL) {
+        return s->in->def->streams->feed_record(s->handle, record, s->tx_buf, count);
+    }
+    return s->in->def->flush(s->handle, s->tx_buf, count);
+}
+
+// One feed (sample != NULL), feed_record (record != NULL) or flush with the
+// loader's retry loop (_callForTransactions), then, when an output is
+// requested, drain_records (_drainRecords).
+static void call_plugin(session *s, const WcSample *sample, const WcRecord *record) {
+    const char *name = sample != NULL ? "feed" : (record != NULL ? "feed_record" : "flush");
     if (s->o->reset_slots && !alloc_tx(s, s->o->slots)) {
         s->stopped = true;
         return;
@@ -163,8 +176,7 @@ static void call_plugin(session *s, const WcSample *sample) {
     for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
         size_t count = s->tx_len;
         s->r->calls++;
-        const int32_t rc = sample != NULL ? s->in->def->feed(s->handle, sample, s->tx_buf, &count)
-                                          : s->in->def->flush(s->handle, s->tx_buf, &count);
+        const int32_t rc = invoke(s, sample, record, &count);
         if (rc == WC_DECODER_NEED_MORE_SLOTS) {
             s->r->need_more++;
             if (count <= s->tx_len) {
@@ -198,12 +210,12 @@ static void call_plugin(session *s, const WcSample *sample) {
             s->stopped = true;
             return;
         }
-        // ABI 1.4 call order: drain_records after every feed and the flush
-        // when an output is requested (_drainRecords); a broken record stops
-        // the instance there, as in the loader.
+        // ABI 1.4 call order: drain_records after every feed, feed_record and
+        // the flush when an output is requested (_drainRecords); a broken
+        // record stops the instance there, as in the loader.
         char why[256] = {0};
         if (s->in->records &&
-            !wcxh_drain_records(&s->in->manifest, s->in->record_port, s->in->def, s->handle,
+            !wcxh_drain_records(&s->in->manifest, s->in->out_req, s->in->def, s->handle,
                                 &s->rec_slots, &s->r->rec, why, sizeof why)) {
             violation(s->r, "%s: %s", name, why);
             s->stopped = true;
@@ -249,7 +261,7 @@ static void feed_sample(session *s, size_t index) {
     sample.timestamp_fs = wcxh_ticks_to_fs(ts, in->fs_per_tick);
     sample.bits_ptr = s->bits;
     sample.bit_width = claimed;
-    call_plugin(s, &sample);
+    call_plugin(s, &sample, NULL);
     if (s->o->fresh_bits) {
         free(s->bits);
         s->bits = NULL;
@@ -275,7 +287,7 @@ static bool session_open(session *s, const wcxh_input *in, const wcxh_run_opts *
 static void session_close(session *s) {
     if (s->handle != NULL) {
         if (!s->stopped && !s->o->skip_flush) {
-            call_plugin(s, NULL);
+            call_plugin(s, NULL, NULL);
         }
         // destroy runs exactly once for every handle create returned
         // (decode()'s finally, lines 1107-1116).
@@ -298,6 +310,23 @@ void wcxh_run_decode(const wcxh_input *in, const wcxh_run_opts *o, wcxh_run *r) 
         const size_t n = sample_count(in, o);
         for (size_t i = 0; i < n && !s.stopped; i++) {
             feed_sample(&s, i);
+        }
+    }
+    session_close(&s);
+}
+
+void wcxh_run_records(const wcxh_input *in, const wcxh_feed *feed, const wcxh_run_opts *o,
+                      wcxh_run *r) {
+    session s;
+    if (session_open(&s, in, o, r)) {
+        if (in->def->streams == NULL || in->def->streams->feed_record == NULL) {
+            // The loader refuses such a manifest at load (ffi_decoder_loader_io
+            // "declares inputs but provides no feed_record").
+            violation(r, "the decoder declares inputs but provides no feed_record");
+            s.stopped = true;
+        }
+        for (size_t i = 0; i < feed->count && !s.stopped; i++) {
+            call_plugin(&s, NULL, &feed->records[i]);
         }
     }
     session_close(&s);

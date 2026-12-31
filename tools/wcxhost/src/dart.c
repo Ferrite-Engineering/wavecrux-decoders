@@ -55,6 +55,30 @@ uint64_t wcxh_fs_to_ticks_ceil(uint64_t fs, uint64_t fs_per_tick) {
     return fs % fs_per_tick == 0 ? floor : floor + 1u;
 }
 
+int wcxh_compare_u64(uint64_t a, uint64_t b) {
+    // compareU64: equal is 0; otherwise the unsigned order.
+    if (a == b) {
+        return 0;
+    }
+    return a < b ? -1 : 1;
+}
+
+static int compare_size(size_t a, size_t b) {
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+int wcxh_compare_host_order(const wcxh_order_key *a, const wcxh_order_key *b) {
+    // mergeInputs: byTime, byEnd, byInput, then the position in the input.
+    int c = wcxh_compare_u64(a->start_fs, b->start_fs);
+    if (c == 0) {
+        c = wcxh_compare_u64(a->end_fs, b->end_fs);
+    }
+    if (c == 0) {
+        c = compare_size(a->input, b->input);
+    }
+    return c != 0 ? c : compare_size(a->pos, b->pos);
+}
+
 size_t wcxh_scratch_bytes(uint32_t bits_per_sample) {
     // Lines 974-975.
     const size_t encoded = ((size_t)bits_per_sample * 2u + 7u) >> 3u;

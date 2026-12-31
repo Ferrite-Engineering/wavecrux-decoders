@@ -20,6 +20,14 @@
 // --check, compares) the records instead of the transactions: one canonical
 // line each, in host order, with exact femtosecond times (records.c).
 //
+//   wcxhost --chain <file> [--vcd <file>] [--records <stage id>] [--slots N]
+//           [--out <file>] [--sort] [--check <expected.json>]
+//
+// --chain (ABI 1.4) runs decoders that feed decoders over one VCD, as
+// WaveCrux runs a decode plan (chain.c has the file format and the rules),
+// and prints the transactions of the chain file's "print" stage (default:
+// the last), or with --records <stage id> that stage's records.
+//
 // Exit status: 0 success; 1 output differs from --check, or a --lifecycle
 // check failed; 2 bad usage or input; 3 the plugin broke the ABI contract.
 
@@ -42,6 +50,7 @@
 
 typedef struct options {
     const char *plugin;
+    const char *chain;
     const char *check;
     const char *out;
     const char *fuzz_seed;
@@ -59,7 +68,9 @@ static const char k_usage[] =
     "               [--records <output>] [--check <expected.json>] [--lifecycle]\n"
     "               [--fuzz-seed <file>]\n"
     "       wcxhost --plugin <lib> --list\n"
-    "See cmake/README.md for the bindings and expected-file formats.\n";
+    "       wcxhost --chain <file> [--vcd <file>] [--records <stage id>] [--slots N]\n"
+    "               [--out <file>] [--sort] [--check <expected.json>]\n"
+    "See cmake/README.md for the bindings, chain and expected-file formats.\n";
 
 static int usage(const char *why) {
     if (why != NULL) {
@@ -93,6 +104,28 @@ static bool add_param(options *o, char *arg) {
     return true;
 }
 
+// The options that must or must not come together. --chain takes everything
+// per decoder from the chain file; its VCD comes from --vcd or the file's
+// "vcd".
+static int check_args(const options *o) {
+    if (o->chain != NULL) {
+        if (o->plugin != NULL || o->setup.bindings_path != NULL || o->setup.decoder_id != NULL ||
+            o->setup.param_count > 0 || o->lifecycle || o->list || o->fuzz_seed != NULL) {
+            return usage("--chain takes the plugins, decoders, bindings and parameters from the "
+                         "chain file; it does not combine with --plugin, --decoder, --bindings, "
+                         "--param, --lifecycle, --list or --fuzz-seed");
+        }
+        return 0;
+    }
+    if (o->plugin == NULL) {
+        return usage("--plugin is required");
+    }
+    if (!o->list && (o->setup.vcd_path == NULL || o->setup.bindings_path == NULL)) {
+        return usage("--vcd and --bindings are required");
+    }
+    return 0;
+}
+
 static int parse_args(options *o, int argc, char **argv) {
     memset(o, 0, sizeof *o);
     o->slots = 16;
@@ -112,6 +145,8 @@ static int parse_args(options *o, int argc, char **argv) {
             return usage("an option is missing its value");
         } else if (strcmp(a, "--plugin") == 0) {
             o->plugin = argv[++i];
+        } else if (strcmp(a, "--chain") == 0) {
+            o->chain = argv[++i];
         } else if (strcmp(a, "--decoder") == 0) {
             o->setup.decoder_id = argv[++i];
         } else if (strcmp(a, "--vcd") == 0) {
@@ -138,13 +173,7 @@ static int parse_args(options *o, int argc, char **argv) {
             return usage("unknown option");
         }
     }
-    if (o->plugin == NULL) {
-        return usage("--plugin is required");
-    }
-    if (!o->list && (o->setup.vcd_path == NULL || o->setup.bindings_path == NULL)) {
-        return usage("--vcd and --bindings are required");
-    }
-    return 0;
+    return check_args(o);
 }
 
 static int list_decoders(const wcxh_plugin *p) {
@@ -204,9 +233,10 @@ static void run_notes(const wcxh_run *r) {
     }
 }
 
-static int emit_output(const options *o, const wcxh_run *r) {
-    char *text =
-        o->setup.records_output != NULL ? wcxh_reclist_format(&r->rec) : wcxh_format(&r->tx);
+// Prints (or writes to --out) the run's transactions, or with `records` its
+// records of output `port`.
+static int emit_output(const options *o, const wcxh_run *r, bool records, size_t port) {
+    char *text = records ? wcxh_reclist_format(&r->rec, port) : wcxh_format(&r->tx);
     if (text == NULL) {
         (void)fputs("wcxhost: out of memory\n", stderr);
         return EXIT_USAGE;
@@ -285,7 +315,7 @@ static void print_line(const char *text, size_t n) {
 
 // --records --check: the expected file is the canonical text (records.c);
 // the first differing line is reported.
-static int check_records(const char *path, const wcxh_run *r) {
+static int check_records(const char *path, const wcxh_run *r, size_t port) {
     char *want = NULL;
     size_t len = 0;
     wcx_error err = {{0}};
@@ -293,7 +323,7 @@ static int check_records(const char *path, const wcxh_run *r) {
         wcx_tool_printf(stderr, "wcxhost: %s: %s\n", path, err.msg);
         return EXIT_USAGE;
     }
-    char *got = wcxh_reclist_format(&r->rec);
+    char *got = wcxh_reclist_format(&r->rec, port);
     if (got == NULL) {
         free(want);
         return EXIT_USAGE;
@@ -312,11 +342,28 @@ static int check_records(const char *path, const wcxh_run *r) {
         (void)fputs("\n", stderr);
         rc = EXIT_MISMATCH;
     } else {
-        wcx_tool_printf(stdout, "wcxhost: %lu records match %s\n", (unsigned long)r->rec.count,
-                        path);
+        wcx_tool_printf(stdout, "wcxhost: %lu records match %s\n",
+                        (unsigned long)wcxh_reclist_count(&r->rec, port), path);
     }
     free(got);
     free(want);
+    return rc;
+}
+
+// Sorts, prints or writes, and checks one run's output; `violations` from
+// every instance involved makes the status 3.
+static int finish(const options *o, wcxh_run *r, bool records, size_t port, unsigned violations) {
+    if (o->sort) {
+        wcxh_txlist_sort(&r->tx);
+    }
+    wcxh_reclist_sort(&r->rec);
+    int rc = emit_output(o, r, records, port);
+    if (rc == 0 && o->check != NULL) {
+        rc = records ? check_records(o->check, r, port) : check_expected(o->check, o->sort, r);
+    }
+    if (violations > 0) {
+        rc = EXIT_VIOLATION;
+    }
     return rc;
 }
 
@@ -337,19 +384,28 @@ static int decode(const options *o, const wcxh_input *in) {
     wcxh_run r;
     wcxh_run_decode(in, &ro, &r);
     run_notes(&r);
-    if (o->sort) {
-        wcxh_txlist_sort(&r.tx);
-    }
-    wcxh_reclist_sort(&r.rec);
-    int rc = emit_output(o, &r);
-    if (rc == 0 && o->check != NULL) {
-        rc = o->setup.records_output != NULL ? check_records(o->check, &r)
-                                             : check_expected(o->check, o->sort, &r);
-    }
-    if (r.violations > 0) {
-        rc = EXIT_VIOLATION;
-    }
+    const int rc = finish(o, &r, o->setup.records_output != NULL, in->record_port, r.violations);
     wcxh_run_free(&r);
+    return rc;
+}
+
+// --chain: every stage runs; the printed stage's output is shown or checked.
+static int run_chain(const options *o) {
+    wcxh_chain_opts co;
+    memset(&co, 0, sizeof co);
+    co.chain_path = o->chain;
+    co.vcd_path = o->setup.vcd_path;
+    co.records_stage = o->setup.records_output;
+    co.slots = o->slots;
+    wcxh_chain_out out;
+    wcx_error err = {{0}};
+    if (!wcxh_chain_run(&co, &out, &err)) {
+        wcx_tool_printf(stderr, "wcxhost: %s\n", err.msg);
+        wcxh_chain_out_free(&out);
+        return EXIT_USAGE;
+    }
+    const int rc = finish(o, &out.run, out.records, out.record_port, out.violations);
+    wcxh_chain_out_free(&out);
     return rc;
 }
 
@@ -358,6 +414,9 @@ int main(int argc, char **argv) {
     const int prc = parse_args(&o, argc, argv);
     if (prc != 0) {
         return prc;
+    }
+    if (o.chain != NULL) {
+        return run_chain(&o);
     }
     wcxh_plugin p;
     wcx_error err = {{0}};

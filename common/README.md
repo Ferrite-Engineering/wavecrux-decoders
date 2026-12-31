@@ -214,6 +214,7 @@ contract. `common/tests/plugins/` holds the test plugin, built with
 (`fixtures/README.md`), its lifecycle unit test and its fuzz target, and the
 stream test plugin (`stream_echo_plugin.c`: a `pcie.tlp` reader, a
 `test.counter` producer and a relay that reads and produces) with its
-lifecycle test and its fuzz seeds for the driver's record-input mode. The
-stream plugin's libFuzzer target is `smoke_stream_echo` (`FUZZ_SMOKE_ONLY`):
-ctest runs it, CI's timed campaign does not.
+lifecycle test and its fuzz seeds for the driver's record-input mode, and a
+three-stage chain through `wcxhost --chain` (`stream_fixtures/README.md`).
+The stream plugin's libFuzzer target is `smoke_stream_echo`
+(`FUZZ_SMOKE_ONLY`): ctest runs it, CI's timed campaign does not.
