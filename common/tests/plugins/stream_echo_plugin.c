@@ -22,14 +22,32 @@
 //                       "V=<data hex>" and `burst` records on output `count`
 //                       (`test.counter` v1: value = data, edge = the edge
 //                       number from 1, tag = parameter `tag`), all at the
-//                       edge time to the edge time + 1 fs. `burst` (1..64)
-//                       drives drain_records' NEED_MORE_SLOTS.
+//                       edge time to the edge time + 1 fs. `burst` (1..65)
+//                       drives drain_records' NEED_MORE_SLOTS. The class's
+//                       records ceiling is 64, so `burst` 65 stops the
+//                       decoder at an edge's 65th record ("more than 64
+//                       records from one call; decoding stopped"): the
+//                       failed-producer tests use it.
 //
 // test.counter_relay    reads `test.counter` v1 on input `in` (fields value
 //                       and edge) and produces `test.counter` v1 on output
 //                       `out`: value + 1, the same edge, tag "relay", the
 //                       same times. One transaction per record, "in:<value>",
-//                       is_error copied from the record.
+//                       is_error copied from the record. Its output declares
+//                       `tag` optional (it always sets it), so the binding
+//                       tests have a producer whose field is optional.
+//
+// test.counter_picky    reads `test.counter` v1 on four optional inputs,
+//                       each declaring one field the producers do not
+//                       provide as declared, for the binding refusals of
+//                       the ABI header ("streams") and the open core's
+//                       decoder_chain.dart streamMismatch:
+//                         as_string   `value` as a string (type differs)
+//                         other_unit  `edge` in unit "cycle" (unit differs)
+//                         needs_tag   `tag` required (optional in the relay)
+//                         needs_seq   `seq` required (no producer has it)
+//                       One transaction per record, labelled with its
+//                       input's name.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -153,8 +171,9 @@ static const wcx_field_spec k_counter_fields[CNT_F_COUNT] = {
 
 enum { SRC_SIG_CLK, SRC_SIG_DATA, SRC_SIG_COUNT };
 
-#define SRC_MAX_BURST 64
-#define SRC_TAG_CAP   32
+#define SRC_MAX_RECORDS 64                    // the class's records ceiling
+#define SRC_MAX_BURST   (SRC_MAX_RECORDS + 1) // one past it: the failed-producer tests
+#define SRC_TAG_CAP     32
 
 static const wcx_signal_spec k_src_signals[SRC_SIG_COUNT] = {{"clk", 1, false}, {"data", 8, false}};
 
@@ -240,7 +259,7 @@ static const wcx_decoder_class k_src_class = {
     .create = src_create,
     .outputs = k_src_outputs,
     .output_count = 1,
-    .max_records_per_call = SRC_MAX_BURST,
+    .max_records_per_call = SRC_MAX_RECORDS,
 };
 
 static WcDecoderHandle src_create(const char *config_json) {
@@ -258,8 +277,15 @@ static const wcx_stream_spec k_relay_inputs[] = {
     {"in", "test.counter", 1, k_relay_in_fields, 2, false},
 };
 
+// The source's fields, with `tag` declared optional.
+static const wcx_field_spec k_relay_out_fields[CNT_F_COUNT] = {
+    {"value", WCX_FIELD_U64, false, NULL},
+    {"edge", WCX_FIELD_U64, false, "edge"},
+    {"tag", WCX_FIELD_STRING, true, NULL},
+};
+
 static const wcx_stream_spec k_relay_outputs[] = {
-    {"out", "test.counter", 1, k_counter_fields, CNT_F_COUNT, false},
+    {"out", "test.counter", 1, k_relay_out_fields, CNT_F_COUNT, false},
 };
 
 static const char k_relay_manifest[] =
@@ -268,8 +294,10 @@ static const char k_relay_manifest[] =
     "\"inputs\":[{\"name\":\"in\",\"stream\":\"test.counter\",\"version\":1,"
     "\"fields\":[{\"name\":\"value\",\"type\":\"u64\"},"
     "{\"name\":\"edge\",\"type\":\"u64\",\"unit\":\"edge\"}]}],"
-    "\"outputs\":[{\"name\":\"out\",\"stream\":\"test.counter\",\"version\":1," COUNTER_FIELDS_JSON
-    "}]}";
+    "\"outputs\":[{\"name\":\"out\",\"stream\":\"test.counter\",\"version\":1,"
+    "\"fields\":[{\"name\":\"value\",\"type\":\"u64\"},"
+    "{\"name\":\"edge\",\"type\":\"u64\",\"unit\":\"edge\"},"
+    "{\"name\":\"tag\",\"type\":\"string\",\"optional\":true}]}]}";
 
 static void relay_record(wcx_decoder *d, void *state, const wcx_record_view *r) {
     (void)state;
@@ -314,9 +342,59 @@ static WcDecoderHandle relay_create(const char *config_json) {
     return wcx_decoder_create(&k_relay_class, config_json);
 }
 
+// ── test.counter_picky ──────────────────────────────────────────────────────
+
+static const wcx_field_spec k_picky_as_string[] = {{"value", WCX_FIELD_STRING, false, NULL}};
+static const wcx_field_spec k_picky_other_unit[] = {{"edge", WCX_FIELD_U64, false, "cycle"}};
+static const wcx_field_spec k_picky_needs_tag[] = {{"tag", WCX_FIELD_STRING, false, NULL}};
+static const wcx_field_spec k_picky_needs_seq[] = {{"seq", WCX_FIELD_U64, false, NULL}};
+
+static const wcx_stream_spec k_picky_inputs[] = {
+    {"as_string", "test.counter", 1, k_picky_as_string, 1, true},
+    {"other_unit", "test.counter", 1, k_picky_other_unit, 1, true},
+    {"needs_tag", "test.counter", 1, k_picky_needs_tag, 1, true},
+    {"needs_seq", "test.counter", 1, k_picky_needs_seq, 1, true},
+};
+
+#define PICKY_PORT "\"stream\":\"test.counter\",\"version\":1,\"optional\":true,\"fields\":"
+
+static const char k_picky_manifest[] =
+    "{\"description\":\"Test plugin: inputs no test.counter producer can feed.\","
+    "\"parameters\":[],\"inputs\":["
+    "{\"name\":\"as_string\"," PICKY_PORT "[{\"name\":\"value\",\"type\":\"string\"}]},"
+    "{\"name\":\"other_unit\"," PICKY_PORT
+    "[{\"name\":\"edge\",\"type\":\"u64\",\"unit\":\"cycle\"}]},"
+    "{\"name\":\"needs_tag\"," PICKY_PORT "[{\"name\":\"tag\",\"type\":\"string\"}]},"
+    "{\"name\":\"needs_seq\"," PICKY_PORT "[{\"name\":\"seq\",\"type\":\"u64\"}]}]}";
+
+static void picky_record(wcx_decoder *d, void *state, const wcx_record_view *r) {
+    (void)state;
+    const size_t n = sizeof k_picky_inputs / sizeof k_picky_inputs[0];
+    (void)wcx_emit(d, r->start_fs, r->end_fs, k_picky_inputs[r->input < n ? r->input : 0].name,
+                   "{}", r->is_error);
+}
+
+static WcDecoderHandle picky_create(const char *config_json);
+
+static const wcx_decoder_class k_picky_class = {
+    .id = "test.counter_picky",
+    .display_name = "Test picky counter reader",
+    .manifest_json = k_picky_manifest,
+    .max_transactions_per_call = 1, // one per record
+    .create = picky_create,
+    .inputs = k_picky_inputs,
+    .input_count = sizeof k_picky_inputs / sizeof k_picky_inputs[0],
+    .on_record = picky_record,
+};
+
+static WcDecoderHandle picky_create(const char *config_json) {
+    return wcx_decoder_create(&k_picky_class, config_json);
+}
+
 // ── entry points ────────────────────────────────────────────────────────────
 
-static const wcx_decoder_class *const k_classes[] = {&k_tlp_class, &k_src_class, &k_relay_class};
+static const wcx_decoder_class *const k_classes[] = {&k_tlp_class, &k_src_class, &k_relay_class,
+                                                     &k_picky_class};
 
 WCX_PLUGIN("WaveCrux decoders stream test plugin", "Test fixture; not for use in WaveCrux.",
            k_classes)

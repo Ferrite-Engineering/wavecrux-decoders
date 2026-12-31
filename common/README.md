@@ -174,6 +174,12 @@ transaction queue: `drain_records` hands over everything or asks for more
 slots with nothing written, a host that does not retry loses nothing, and the
 record bytes stay valid until the next call on the handle.
 `max_records_per_call` bounds one call, like `max_transactions_per_call`.
+An instance in the error state (a bad configuration, or a call that went past
+`max_records_per_call` or the record arena) answers every drain with
+`WC_DECODER_ERR` and no records, never the records it queued before the
+failure: the host stops there and marks the decode incomplete, so a reader is
+not run on part of a stream. Its one error transaction has already gone out
+from the call before the drain.
 
 A reader gets each record already checked (`wcx_record_check`: the value
 count, every kind, booleans, lengths, UTF-8) and in host order, and reads it

@@ -254,10 +254,14 @@ char *wcxh_record_line(const wcx_manifest *m, size_t port, const WcRecord *r, ch
 // drain_records with the loader's retry, starting from *slots (kept between
 // calls); every record checked (its port must be one of the `requested`
 // outputs, an array of m->output_count flags) and appended with a copy of its
-// values. False with `why` on a breach.
+// values. False with `why` when the instance must stop: *stop_rc is the code
+// drain_records returned when it was not OK (the plugin stopped itself, as
+// the loader's drain_records-error), else WC_DECODER_OK and the records broke
+// the contract.
 WCX_NODISCARD bool wcxh_drain_records(const wcx_manifest *m, const bool *requested,
                                       const WcDecoderDef *def, WcDecoderHandle h, size_t *slots,
-                                      wcxh_reclist *out, char *why, size_t why_cap);
+                                      wcxh_reclist *out, int32_t *stop_rc, char *why,
+                                      size_t why_cap);
 
 // Appends `r` (already checked) with a copy of its values; takes `line`.
 WCX_NODISCARD bool wcxh_reclist_add(wcxh_reclist *l, const WcRecord *src, char *line);

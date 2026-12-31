@@ -1,0 +1,23 @@
+{
+  "vcd": "../../../../common/tests/plugins/stream_fixtures/generated/counter_source_burst_10ps.vcd",
+  "decoders": [
+    {
+      "id": "src",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.counter_source",
+      "signal_bindings": {"clk": "tb.clk", "data": "tb.data"}
+    },
+    {
+      "id": "relay",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.counter_relay",
+      "inputs": {"in": {"from": "src", "output": "count"}}
+    },
+    {
+      "id": "picky",
+      "plugin": "@wcx_stream_echo@",
+      "decoder": "test.counter_picky",
+      "inputs": {"needs_tag": {"from": "relay", "output": "out"}}
+    }
+  ]
+}

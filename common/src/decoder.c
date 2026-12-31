@@ -566,6 +566,16 @@ int32_t wcx_decoder_drain_records(WcDecoderHandle handle, WcRecord *out_records,
     if (d == NULL || inout_count == NULL) {
         return WC_DECODER_ERR;
     }
+    if (d->failed) {
+        // A failed instance hands over nothing, not the records it queued
+        // before it stopped: a reader must never run on part of a stream.
+        // The host calls drain_records only after a feed, feed_record or
+        // flush, which has already returned the one error transaction; the
+        // error return makes the host stop and mark the decode incomplete
+        // (it keeps the transactions), so the reader is not run at all.
+        *inout_count = 0;
+        return WC_DECODER_ERR;
+    }
     if (!d->produces) {
         *inout_count = 0; // nothing requested: nothing queued
         return WC_DECODER_OK;

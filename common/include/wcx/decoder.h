@@ -81,6 +81,11 @@
 //     wcx_record_<type> setters, wcx_record_end) and hands them to the host
 //     at the drain after each feed, feed_record and flush, under the same
 //     NEED_MORE_SLOTS and lifetime rules as transactions;
+//   * once the instance is in the error state, answers every drain with
+//     WC_DECODER_ERR and no records, not the records queued before the
+//     failure: the host stops there and marks the decode incomplete, so no
+//     reader runs on part of a stream (the error transaction has already
+//     gone out from the feed, feed_record or flush before the drain);
 //   * checks every record the host feeds (wcx_record_check) and the order of
 //     their times before on_record sees it.
 //

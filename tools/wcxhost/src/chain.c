@@ -17,9 +17,11 @@
 //     fields by name (an optional field the output lacks arrives absent), and
 //     the inputs merged by the same key, a tie going to the lower input
 //     index; it is drained after every feed_record when it produces too;
-//   - a reader whose bound producer failed (create returned NULL, a call
-//     failed, or a record broke the contract) gets nothing: WaveCrux shows
-//     it "failed" with no transactions. No partial input (design §6.3).
+//   - a reader whose bound producer failed (create returned NULL, a call or a
+//     drain_records returned an error, or a record broke the contract) gets
+//     nothing: WaveCrux shows it "failed" with no transactions, never a reader
+//     run on part of a stream (decodeAll skips a reader whose input's
+//     producer is not ok; the loader marks a run incomplete on any of these).
 //
 // Chain file:
 //

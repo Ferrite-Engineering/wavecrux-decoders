@@ -44,3 +44,20 @@ so the second record of each edge decodes only when the host drains the
 relay after every `feed_record`, as the ABI's call order says; the
 transactions test also runs with `--slots 0`, so every `feed_record` first
 asks for more slots.
+
+## Refused and failed chains
+
+`tools/wcxhost/tests/chains/` holds chains over the same trace that WaveCrux
+would refuse or show failed:
+
+- `mismatch_type`, `mismatch_unit`, `mismatch_missing`, `mismatch_optional`
+  bind one input of `test.counter_picky` each, to `src.count` or (for the
+  optional case) `relay.out`, whose `tag` the relay declares optional. Each is
+  a usage error carrying the open core's `streamMismatch` message
+  (`lib/services/decoders/decoder_chain.dart`) for that field.
+- `failed_producer_config` gives `src` `burst` 0, outside 1..65, so it fails
+  at create; `failed_producer_midrun` gives it `burst` 65, one past the
+  class's 64 records per call, so it stops at the first rising edge (tick 5)
+  with 64 records queued. Either way `src`'s drain returns an error, `relay`
+  runs on nothing and prints no transactions (`empty.expected.json`), and
+  wcxhost notes that the producer did not finish.

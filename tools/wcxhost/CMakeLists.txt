@@ -87,8 +87,8 @@ set_tests_properties(wcxhost.records.unknown_output PROPERTIES
     PASS_REGULAR_EXPRESSION "declares no output named \"nosuch\"")
 wcx_test_environment(wcxhost.records.reports_first_difference wcxhost.records.unknown_output)
 
-# ABI 1.4 --chain (design: a producer, a relay that both reads and produces,
-# and a second relay). The relay keeps at most one undrained record
+# ABI 1.4 --chain: a producer, a relay that both reads and produces, and a
+# second relay. The relay keeps at most one undrained record
 # (max_records_per_call 1), so it decodes past its second record only when the
 # host drains it after every feed_record. --slots 0 makes every feed_record
 # ask for more slots once. Expected values: stream_fixtures/README.md.
@@ -106,6 +106,34 @@ wcx_add_chain_test(wcxhost.chain.incompatible_stream
     "${_wcxh_tests}/chains/incompatible_stream.chain.json"
     PASS_REGULAR_EXPRESSION
     "cannot read src.count: the output is stream `test.counter` version 1; the input reads `pcie.tlp` version 1")
+# The four field-level refusals, one binding each, with the open core's
+# decoder_chain.dart streamMismatch messages (test.counter_picky's inputs).
+set(_wcxh_refused "${_wcxh_tests}/chains")
+wcx_add_chain_test(wcxhost.chain.mismatch_type "${_wcxh_refused}/mismatch_type.chain.json"
+    PASS_REGULAR_EXPRESSION
+    "stage picky, input as_string cannot read src.count: field `value` is `u64` in the output, `string` in the input")
+wcx_add_chain_test(wcxhost.chain.mismatch_unit "${_wcxh_refused}/mismatch_unit.chain.json"
+    PASS_REGULAR_EXPRESSION
+    "stage picky, input other_unit cannot read src.count: field `edge` has unit `edge` in the output, `cycle` in the input")
+wcx_add_chain_test(wcxhost.chain.mismatch_missing "${_wcxh_refused}/mismatch_missing.chain.json"
+    PASS_REGULAR_EXPRESSION
+    "stage picky, input needs_seq cannot read src.count: field `seq` is missing from the output")
+wcx_add_chain_test(wcxhost.chain.mismatch_optional "${_wcxh_refused}/mismatch_optional.chain.json"
+    PASS_REGULAR_EXPRESSION
+    "stage picky, input needs_tag cannot read relay.out: field `tag` is optional in the output but required by the input")
+# A producer that fails (a bad parameter at create, or a stop mid-run once it
+# has queued records) refuses its drain; its reader runs on nothing, never on
+# part of the stream, and prints no transactions (WaveCrux: failed).
+wcx_add_chain_test(wcxhost.chain.failed_producer_config
+    "${_wcxh_refused}/failed_producer_config.chain.json"
+    PASS_REGULAR_EXPRESSION
+    "stage relay: input in's producer src did not finish; WaveCrux shows it failed with no transactions")
+wcx_add_chain_test(wcxhost.chain.failed_producer_midrun
+    "${_wcxh_refused}/failed_producer_midrun.chain.json"
+    CHECK "${_wcxh_refused}/empty.expected.json")
+wcx_add_chain_test(wcxhost.chain.failed_producer_midrun.note
+    "${_wcxh_refused}/failed_producer_midrun.chain.json"
+    PASS_REGULAR_EXPRESSION "stage src: drain_records returned 1.*stage relay: input in's producer src did not finish")
 add_test(NAME wcxhost.chain.reader_alone
          COMMAND wcxhost --plugin "$<TARGET_FILE:wcx_stream_echo>" --decoder test.counter_relay
                  --vcd "${_wcxh_stream}/counter_source_burst_10ps.vcd"

@@ -78,7 +78,10 @@ typedef struct wcx_field_spec {
 typedef struct wcx_stream_spec {
     const char *name;   // the port name, [a-z][a-z0-9_]*
     const char *stream; // "pcie.tlp": two or more dot-separated lowercase segments
-    uint32_t version;   // from 1
+    // From 1 (the manifest's is 32-bit). 64 bits wide so the table, kept in
+    // manifest order for positional initializers, has no interior padding:
+    // clang-tidy's padding check flags a table of four or more ports otherwise.
+    uint64_t version;
     const wcx_field_spec *fields;
     size_t field_count;
     bool optional; // inputs only: the input may be left unbound

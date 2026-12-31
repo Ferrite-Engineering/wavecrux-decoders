@@ -269,8 +269,9 @@ static bool take_records(const wcx_manifest *m, const bool *requested, const WcR
 }
 
 bool wcxh_drain_records(const wcx_manifest *m, const bool *requested, const WcDecoderDef *def,
-                        WcDecoderHandle h, size_t *slots, wcxh_reclist *out, char *why,
-                        size_t why_cap) {
+                        WcDecoderHandle h, size_t *slots, wcxh_reclist *out, int32_t *stop_rc,
+                        char *why, size_t why_cap) {
+    *stop_rc = WC_DECODER_OK;
     if (def->streams == NULL || def->streams->drain_records == NULL) {
         WCX_IGNORE(wcx_str_copy(why, why_cap, "the decoder has no drain_records"));
         return false;
@@ -296,10 +297,17 @@ bool wcxh_drain_records(const wcx_manifest *m, const bool *requested, const WcDe
             *slots = next;
             continue;
         }
-        bool ok = rc == WC_DECODER_OK;
-        if (!ok) {
+        if (rc != WC_DECODER_OK) {
+            // _drainRecords: an error return stops the instance (the loader
+            // logs drain_records-error and marks the decode incomplete); it
+            // is not a contract breach unless the code is not a WC_DECODER_*.
+            free(buf);
+            *stop_rc = rc;
             WCX_IGNORE(wcx_str_format(why, why_cap, "drain_records returned %d", (int)rc));
-        } else if (count > *slots) {
+            return false;
+        }
+        bool ok = true;
+        if (count > *slots) {
             ok = false;
             WCX_IGNORE(wcx_str_format(why, why_cap, "drain_records reported %lu in a buffer of %lu",
                                       (unsigned long)count, (unsigned long)*slots));

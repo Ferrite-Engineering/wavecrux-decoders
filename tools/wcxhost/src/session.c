@@ -164,6 +164,29 @@ static int32_t invoke(session *s, const WcSample *sample, const WcRecord *record
     return s->in->def->flush(s->handle, s->tx_buf, count);
 }
 
+// ABI 1.4 call order: drain_records after every feed, feed_record and the
+// flush when an output is requested (_drainRecords). An error return stops
+// the instance as a failed call does (the loader's drain_records-error); a
+// broken record stops it as a contract violation, as in the loader.
+static void drain_after(session *s, const char *call) {
+    char why[256] = {0};
+    int32_t rc = WC_DECODER_OK;
+    if (wcxh_drain_records(&s->in->manifest, s->in->out_req, s->in->def, s->handle, &s->rec_slots,
+                           &s->r->rec, &rc, why, sizeof why)) {
+        return;
+    }
+    s->stopped = true;
+    if (rc == WC_DECODER_OK) {
+        violation(s->r, "%s: %s", call, why);
+        return;
+    }
+    s->r->stop_rc = rc;
+    s->r->stop_call = "drain_records";
+    if (rc != WC_DECODER_ERR) {
+        violation(s->r, "drain_records returned %d, which is not a WC_DECODER_* code", (int)rc);
+    }
+}
+
 // One feed (sample != NULL), feed_record (record != NULL) or flush with the
 // loader's retry loop (_callForTransactions), then, when an output is
 // requested, drain_records (_drainRecords).
@@ -210,15 +233,8 @@ static void call_plugin(session *s, const WcSample *sample, const WcRecord *reco
             s->stopped = true;
             return;
         }
-        // ABI 1.4 call order: drain_records after every feed, feed_record and
-        // the flush when an output is requested (_drainRecords); a broken
-        // record stops the instance there, as in the loader.
-        char why[256] = {0};
-        if (s->in->records &&
-            !wcxh_drain_records(&s->in->manifest, s->in->out_req, s->in->def, s->handle,
-                                &s->rec_slots, &s->r->rec, why, sizeof why)) {
-            violation(s->r, "%s: %s", name, why);
-            s->stopped = true;
+        if (s->in->records) {
+            drain_after(s, name);
         }
         return;
     }
@@ -274,7 +290,7 @@ static bool session_open(session *s, const wcxh_input *in, const wcxh_run_opts *
     s->in = in;
     s->o = o;
     s->r = r;
-    s->rec_slots = 64; // the loader's first record buffer (design §6.4)
+    s->rec_slots = 64; // the loader's first record buffer (_NativeRun.recordLen)
     if (!alloc_tx(s, o->slots)) {
         return false;
     }

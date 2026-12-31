@@ -182,8 +182,10 @@ wcxhost --chain <file> [--vcd <file>] [--records <stage id>] [--slots N]
   to its own fields by name (an optional field the output lacks arrives
   absent), the inputs merged by the same key with a tie going to the lower
   input, and a stage that reads and produces is drained after every
-  `feed_record`. A reader whose producer failed gets nothing (WaveCrux shows
-  it failed). It prints the `"print"` stage's transactions (default: the
+  `feed_record`. A reader whose producer failed (create returned NULL, a
+  call or a `drain_records` returned an error, or a record broke the
+  contract) gets nothing, never part of the stream (WaveCrux shows it
+  failed). It prints the `"print"` stage's transactions (default: the
   last stage), or with `--records <stage id>` that stage's records. A chain
   WaveCrux could not run is a usage error (exit 2) naming the reason: an
   input reading a later or unknown stage, an output the producer does not

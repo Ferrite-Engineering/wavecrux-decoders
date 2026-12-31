@@ -21,7 +21,11 @@ All notable changes to the PCIe decoders (`wcx_pcie`). The format is
   (`tools/generate_records.py`), among them both directions of a new
   two-direction link fixture (`dll_link_two_dirs_w16_10ps`); chain tests run
   the decoders into a test TLP reader through `wcxhost --chain`
-  (`fixtures/chains/`).
+  (`fixtures/chains/`). A decoder that stops (a configuration error, such as
+  `line_rate` gen3 without `startblock` and `syncheader` bound, or a call past
+  its limits) reports its one error transaction and then hands over no
+  records: `drain_records` returns an error, so WaveCrux shows its readers
+  failed instead of running them on part of the link.
 - 8.0 GT/s (Gen3, 128b/130b) in the PIPE and Data Link Layer decoders
   (`SPEC.md` §13), x1 to x16, version 0.4.0. New optional signals `rate`,
   `startblock`, `syncheader` and `datavalid` (and lane l's own

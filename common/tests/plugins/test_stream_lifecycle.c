@@ -16,7 +16,7 @@
 #include "wcx/manifest.h"
 #include "wcx/test.h"
 
-enum { DEF_TLP, DEF_SRC, DEF_RELAY, DEF_COUNT };
+enum { DEF_TLP, DEF_SRC, DEF_RELAY, DEF_PICKY, DEF_COUNT };
 
 typedef struct plugin {
     WcDecoderDef defs[DEF_COUNT];
@@ -83,6 +83,7 @@ WCX_TEST(registration_sets_streams_and_manifests_parse) {
     WCX_CHECK_STR_EQ(p.defs[DEF_TLP].id, "test.pcie_tlp_echo");
     WCX_CHECK_STR_EQ(p.defs[DEF_SRC].id, "test.counter_source");
     WCX_CHECK_STR_EQ(p.defs[DEF_RELAY].id, "test.counter_relay");
+    WCX_CHECK_STR_EQ(p.defs[DEF_PICKY].id, "test.counter_picky");
 }
 
 // clk 0 at 0 fs (data 0x11), 1 at 10 fs (data 0x22): one rising edge at 10 fs
@@ -250,6 +251,81 @@ WCX_TEST(stream_configuration_errors_are_one_error_transaction) {
                     "input \"tlp\" is required but not bound");
     check_one_error(t, &p.defs[DEF_TLP], "{\"inputs\":{\"tlp\":true,\"x\":true}}",
                     "configuration binds input \"x\", which this decoder does not declare");
+}
+
+// A producer in the error state hands over no records: drain_records returns
+// WC_DECODER_ERR with *inout_count 0 after the call that returned its one
+// error transaction, so the host stops it and never runs a reader on part of
+// its stream.
+static void check_drain_refused(wcx_test *t, const WcDecoderDef *def, WcDecoderHandle h) {
+    WcRecord rec[80];
+    size_t n = sizeof rec / sizeof rec[0];
+    WCX_CHECK_EQ_I64(def->streams->drain_records(h, rec, &n), WC_DECODER_ERR);
+    WCX_CHECK_EQ_U64(n, 0);
+}
+
+WCX_TEST(failed_producer_drains_nothing) {
+    plugin p;
+    WCX_REQUIRE(load(&p));
+    const WcDecoderDef *def = &p.defs[DEF_SRC];
+    uint8_t buf[32];
+    WcTransaction tx[4];
+
+    // A configuration error (an output the class does not declare): the first
+    // feed returns the error transaction, the drain after it refuses.
+    WcDecoderHandle h = def->create(SRC_CFG("") ",\"outputs\":{\"other\":true}}");
+    WCX_REQUIRE(h != NULL);
+    WcSample s = src_sample(buf, 0, 0, 0x01);
+    WCX_REQUIRE(feed(def, h, &s, tx, 4) == 1);
+    WCX_CHECK_STR_EQ(tx[0].label,
+                     "configuration requests output \"other\", which this decoder does not "
+                     "declare");
+    WCX_CHECK_EQ_U64(tx[0].is_error, 1);
+    check_drain_refused(t, def, h);
+    def->destroy(h);
+
+    // A stop mid-run: burst 65 against the class's ceiling of 64 records per
+    // call. The edge's transaction and then the error transaction; the 64
+    // records queued before the 65th are never handed over, at this drain or
+    // after the flush.
+    h = def->create(SRC_CFG("\"burst\":65") ",\"outputs\":{\"count\":true}}");
+    WCX_REQUIRE(h != NULL);
+    s = src_sample(buf, 0, 0, 0x01);
+    WCX_CHECK_EQ_U64(feed(def, h, &s, tx, 4), 0);
+    WcRecord none[4];
+    WCX_CHECK_EQ_U64(drain(def, h, none, 4), 0);
+    s = src_sample(buf, 10, 1, 0x02);
+    WCX_REQUIRE(feed(def, h, &s, tx, 4) == 2);
+    WCX_CHECK_STR_EQ(tx[0].label, "V=0x01");
+    WCX_CHECK_STR_EQ(tx[1].label, "more than 64 records from one call; decoding stopped");
+    WCX_CHECK_EQ_U64(tx[1].is_error, 1);
+    check_drain_refused(t, def, h);
+    size_t n = 4;
+    WCX_CHECK_EQ_I64(def->flush(h, tx, &n), WC_DECODER_OK);
+    WCX_CHECK_EQ_U64(n, 0);
+    check_drain_refused(t, def, h);
+    def->destroy(h);
+}
+
+// A record on each of test.counter_picky's inputs is one transaction labelled
+// with the input (its documented behaviour).
+WCX_TEST(picky_reader_labels_its_input) {
+    plugin p;
+    WCX_REQUIRE(load(&p));
+    const WcDecoderDef *def = &p.defs[DEF_PICKY];
+    WcDecoderHandle h = def->create("{\"inputs\":{\"as_string\":false,\"other_unit\":false,"
+                                    "\"needs_tag\":true,\"needs_seq\":false}}");
+    WCX_REQUIRE(h != NULL);
+    WcValue v = {WC_VALUE_STRING, 0, 0, (const uint8_t *)"t", 1};
+    const WcRecord r = {5, 6, &v, 1, 2, 0, 0};
+    WcTransaction tx[2];
+    size_t n = 2;
+    WCX_CHECK_EQ_I64(def->streams->feed_record(h, &r, tx, &n), WC_DECODER_OK);
+    WCX_REQUIRE(n == 1);
+    WCX_CHECK_STR_EQ(tx[0].label, "needs_tag");
+    WCX_CHECK_EQ_U64(tx[0].start_fs, 5);
+    WCX_CHECK_EQ_U64(tx[0].end_fs, 6);
+    def->destroy(h);
 }
 
 // A pcie.tlp record: bytes, seq, replay, and the optional note absent.
@@ -536,6 +612,8 @@ int main(void) {
     WCX_RUN(&t, host_that_skips_the_drain_retry_loses_nothing);
     WCX_RUN(&t, source_without_outputs_queues_nothing);
     WCX_RUN(&t, stream_configuration_errors_are_one_error_transaction);
+    WCX_RUN(&t, failed_producer_drains_nothing);
+    WCX_RUN(&t, picky_reader_labels_its_input);
     WCX_RUN(&t, tlp_echo_labels_each_record);
     WCX_RUN(&t, feed_record_need_more_slots_retry);
     WCX_RUN(&t, broken_records_are_contained);
