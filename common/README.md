@@ -118,7 +118,8 @@ the section next to the number.
 | `sample.h` | The packed-sample layout exactly as WaveCrux builds it; reading a signal, a slice or a bit with its X/Z flag |
 | `edge.h` | Clock-edge tracking that keeps the previous sample, for pre-edge (default) or at-edge data |
 | `emit.h` | The `NEED_MORE_SLOTS` queue and its state machine (used by the base; usable alone) |
-| `decoder.h` | The decoder base, `wcx_register`, `WCX_PLUGIN` |
+| `stream.h` | ABI 1.4 typed record streams: output and input tables, the reader's checked value accessors, the record checks, the producer's record queue |
+| `decoder.h` | The decoder base, `wcx_register`, `WCX_PLUGIN`; streams: `outputs` / `inputs` / `on_record` in the class, `wcx_record_begin` ... `_end` to produce |
 | `test.h` | Unit test macros with file:line reports; ctest exit codes |
 
 Test-tool support, never linked into a plugin: `fuzz/include/wcx/fuzz_driver.h`
@@ -143,6 +144,44 @@ feed(sample):
     validate; on_sample once; drain
 flush: the same, keyed on "pending flush"
 ```
+
+## Streams (ABI 1.4)
+
+A class may declare `outputs` (records other decoders read) and a class may
+declare `inputs` instead of signals (it reads another decoder's records in
+`on_record`). The base checks both tables against the manifest at every
+create, sets `WcDecoderDef.streams`, and runs the calls in the header's
+order:
+
+```
+producer: create; feed then drain_records (per sample); flush then drain_records; destroy
+reader:   create; feed_record then drain_records (per record, when it also produces);
+          flush then drain_records; destroy
+```
+
+A producer builds a record inside a callback and the base queues it:
+
+```c
+if (wcx_record_begin(d, OUT_TLP)) {        // false when no reader is bound
+    wcx_record_bytes(d, F_BYTES, tlp, n);  // every value is copied
+    wcx_record_u64(d, F_SEQ, seq);
+    wcx_record_end(d, start_fs, end_fs, !lcrc_ok);
+}
+```
+
+The record queue (`wcx/stream.h`) follows the same state machine as the
+transaction queue: `drain_records` hands over everything or asks for more
+slots with nothing written, a host that does not retry loses nothing, and the
+record bytes stay valid until the next call on the handle.
+`max_records_per_call` bounds one call, like `max_transactions_per_call`.
+
+A reader gets each record already checked (`wcx_record_check`: the value
+count, every kind, booleans, lengths, UTF-8) and in host order, and reads it
+with `wcx_value_u64` and friends, which check the kind and the index. The
+base reports, as the instance's one error transaction, a record on an
+unbound input, a record out of order, a reader created without `inputs` in
+its config (a host older than ABI 1.4), and an `outputs` or `inputs` entry
+the class does not declare.
 
 ## Why a parser of our own
 
@@ -172,4 +211,9 @@ therefore empty (see its README).
 overflow, escaping, packing across byte boundaries with X/Z and the retry
 contract. `common/tests/plugins/` holds the test plugin, built with
 `wcx_add_decoder` exactly like a real decoder, with hand-derived fixtures
-(`fixtures/README.md`), its lifecycle unit test and its fuzz target.
+(`fixtures/README.md`), its lifecycle unit test and its fuzz target, and the
+stream test plugin (`stream_echo_plugin.c`: a `pcie.tlp` reader, a
+`test.counter` producer and a relay that reads and produces) with its
+lifecycle test and its fuzz seeds for the driver's record-input mode. The
+stream plugin's libFuzzer target is `smoke_stream_echo` (`FUZZ_SMOKE_ONLY`):
+ctest runs it, CI's timed campaign does not.

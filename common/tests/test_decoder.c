@@ -496,7 +496,8 @@ WCX_TEST(register_two_call_pattern) {
     WCX_CHECK_STR_EQ(defs[1].id, "t.dec");
     WCX_CHECK(defs[1].create == td_create);
     WCX_CHECK(defs[1].feed == wcx_decoder_feed);
-    WCX_CHECK(defs[1]._reserved0 == NULL && defs[1]._reserved1 == 0);
+    // ABI 1.4 renamed _reserved0 to `streams`: NULL for a class without any.
+    WCX_CHECK(defs[1].streams == NULL && defs[1]._reserved1 == 0);
     WCX_CHECK_EQ_I64(wcx_register(classes, 2, defs, NULL), WC_DECODER_ERR);
     wcx_decoder_class broken = k_class;
     broken.create = NULL;

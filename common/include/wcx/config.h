@@ -53,10 +53,12 @@
 typedef struct wcx_config {
     char *text; // owned copy of config_json
     wcx_jdoc doc;
-    size_t decoder_id; // token index or WCX_JSON_NONE, for each of the four keys
+    size_t decoder_id; // token index or WCX_JSON_NONE, for each of the known keys
     size_t bindings;
     size_t parameters;
     size_t options;
+    size_t outputs; // ABI 1.4: {"<output>": true}, the outputs the host drains
+    size_t inputs;  // ABI 1.4: {"<input>": true | false}, whether each is bound
 } wcx_config;
 
 // Parses `config_json` (NUL-terminated; NULL is an error). On failure the
@@ -72,6 +74,17 @@ bool wcx_config_decoder_id_is(const wcx_config *cfg, const char *id);
 
 // True when `signal` has a binding with a non-empty value.
 bool wcx_config_is_bound(const wcx_config *cfg, const char *signal);
+
+// ABI 1.4. "outputs" and "inputs" are absent, null or objects whose values
+// are true or false (anything else fails wcx_config_parse).
+//
+// True when "inputs" is present: the host knows ABI 1.4 streams. A reading
+// decoder without it runs in an older host.
+bool wcx_config_has_inputs(const wcx_config *cfg);
+// True when output `name` is requested ("outputs": {"<name>": true}).
+bool wcx_config_output_requested(const wcx_config *cfg, const char *name);
+// True when input `name` is bound ("inputs": {"<name>": true}).
+bool wcx_config_input_bound(const wcx_config *cfg, const char *name);
 
 // Integer parameter within [min, max]; `def` when absent.
 WCX_NODISCARD bool wcx_config_int(const wcx_config *cfg, const char *name, int64_t def, int64_t min,

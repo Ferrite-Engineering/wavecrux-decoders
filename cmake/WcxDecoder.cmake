@@ -11,6 +11,7 @@
 #       [UNIT_TESTS  <c files...>]       # one executable + ctest each
 #       [FIXTURES_DIR <dir>]             # holds generated/ and captured/
 #       [FUZZ_TARGET <c file>]           # defines LLVMFuzzerTestOneInput
+#       [FUZZ_SMOKE_ONLY]                # test plugins: no CI fuzz campaign
 #       [INCLUDE_DIRS <dirs...>])        # private include dirs for the sources
 #
 # Targets created (all prefixed with the short name):
@@ -18,7 +19,12 @@
 #                      the fuzz target and the replay runner link it)
 #   wcx_<short>        SHARED plugin: libwcx_<short>.so / .dylib, wcx_<short>.dll
 #   <short>_<test>     one executable per UNIT_TESTS entry
-#   fuzz_<short>       libFuzzer executable (WCX_FUZZ=ON only)
+#   fuzz_<short>       libFuzzer executable (WCX_FUZZ=ON only). With
+#                      FUZZ_SMOKE_ONLY it is named smoke_<short>: ctest's
+#                      fuzz.smoke still runs it, but CI's timed campaign, which
+#                      runs every bin/fuzz_* (each for 60 s, 30 min weekly),
+#                      does not. For test plugins, which never ship, so the
+#                      campaign's time goes to shipped decoders.
 #   <short>_fuzz_replay  runs the fuzz target over fuzz/corpus and
 #                      fuzz/regressions in every ordinary build
 #
@@ -82,7 +88,7 @@ function(wcx_add_unit_test test_name exe_name source)
 endfunction()
 
 function(wcx_add_decoder)
-    cmake_parse_arguments(ARG "" "NAME;ID;FIXTURES_DIR;FUZZ_TARGET"
+    cmake_parse_arguments(ARG "FUZZ_SMOKE_ONLY" "NAME;ID;FIXTURES_DIR;FUZZ_TARGET"
                           "SOURCES;UNIT_TESTS;INCLUDE_DIRS" ${ARGN})
     if(NOT ARG_NAME OR NOT ARG_ID OR NOT ARG_SOURCES)
         message(FATAL_ERROR "wcx_add_decoder: NAME, ID and SOURCES are required")
@@ -170,9 +176,13 @@ function(wcx_add_decoder)
         wcx_test_environment(${short}.fuzz.replay)
 
         if(WCX_FUZZ)
-            add_executable(fuzz_${short} "${fuzz_src}")
-            target_link_libraries(fuzz_${short} PRIVATE ${obj} wcx_common wcx_fuzz_driver)
-            target_link_options(fuzz_${short} PRIVATE -fsanitize=fuzzer)
+            set(fuzz_exe fuzz_${short})
+            if(ARG_FUZZ_SMOKE_ONLY)
+                set(fuzz_exe smoke_${short})
+            endif()
+            add_executable(${fuzz_exe} "${fuzz_src}")
+            target_link_libraries(${fuzz_exe} PRIVATE ${obj} wcx_common wcx_fuzz_driver)
+            target_link_options(${fuzz_exe} PRIVATE -fsanitize=fuzzer)
             # libFuzzer writes new inputs into its FIRST corpus directory, so
             # that one is in the build tree; the checked-in corpus and
             # regressions are read-only seeds after it.
@@ -185,7 +195,7 @@ function(wcx_add_decoder)
                 endif()
             endforeach()
             add_test(NAME ${short}.fuzz.smoke
-                     COMMAND fuzz_${short} -runs=5000 -rss_limit_mb=512 -timeout=5
+                     COMMAND ${fuzz_exe} -runs=5000 -rss_limit_mb=512 -timeout=5
                              "-artifact_prefix=${CMAKE_CURRENT_BINARY_DIR}/" ${corpus_dirs})
             wcx_test_environment(FUZZ ${short}.fuzz.smoke)
         endif()

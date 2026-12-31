@@ -47,7 +47,7 @@ What you get (all names derive from `NAME`):
 | `pcie_pipe.golden.<generated\|captured>.<stem>` | `wcxhost --sort --check` on each fixture (order-insensitive, see below) |
 | `pcie_pipe.lifecycle.<generated\|captured>.<stem>` | `wcxhost --lifecycle` on each fixture |
 | `pcie_pipe.fuzz.replay` | the fuzz target over `fuzz/corpus/*` and `fuzz/regressions/*`, in every build, on every compiler |
-| `fuzz_pcie_pipe`, `pcie_pipe.fuzz.smoke` | the libFuzzer binary and a 5000-run smoke test (`WCX_FUZZ=ON` only) |
+| `fuzz_pcie_pipe`, `pcie_pipe.fuzz.smoke` | the libFuzzer binary and a 5000-run smoke test (`WCX_FUZZ=ON` only). A test plugin passes `FUZZ_SMOKE_ONLY`: its binary is `smoke_<name>`, which the smoke test runs and CI's timed campaign over `bin/fuzz_*` skips, so campaign time goes to shipped decoders |
 
 Fixtures, corpus and regression files are globbed with `CONFIGURE_DEPENDS`:
 adding one needs no CMake edit, only a rebuild.

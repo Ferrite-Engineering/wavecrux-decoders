@@ -64,6 +64,37 @@
 //   * Emit with wcx_emit; build strings with wcx_decoder_arena() (or point at
 //     static strings). Do not keep pointers to the sample bits or to arena
 //     strings beyond the callback.
+//
+// Streams (ABI 1.4, wcx/stream.h). A class may declare `outputs`, typed
+// record streams other decoders read, and a class may declare `inputs`
+// instead of signals, reading another decoder's records through `on_record`.
+// The C tables are checked against the manifest's "outputs" and "inputs" at
+// every create. The base then also:
+//
+//   * sets WcDecoderDef.streams, so the host finds drain_records and
+//     feed_record;
+//   * reads config_json's "outputs" (which outputs the host drains) and
+//     "inputs" (which inputs are bound); a reading instance whose config has
+//     no "inputs" key runs in a host older than ABI 1.4 and reports "needs
+//     WaveCrux 2.1 or later" as its one error transaction, from flush;
+//   * queues the records a callback builds (wcx_record_begin, the
+//     wcx_record_<type> setters, wcx_record_end) and hands them to the host
+//     at the drain after each feed, feed_record and flush, under the same
+//     NEED_MORE_SLOTS and lifetime rules as transactions;
+//   * checks every record the host feeds (wcx_record_check) and the order of
+//     their times before on_record sees it.
+//
+//   static const wcx_field_spec k_tlp_fields[] = {
+//       {"bytes", WCX_FIELD_BYTES, false, NULL}, {"seq", WCX_FIELD_U64, false, NULL}};
+//   static const wcx_stream_spec k_outputs[] = {
+//       {"tlp", "pcie.tlp", 1, k_tlp_fields, 2, false}};
+//   ... .outputs = k_outputs, .output_count = 1, .max_records_per_call = 8, ...
+//
+//   if (wcx_record_begin(d, OUT_TLP)) {             // false when not requested
+//       wcx_record_bytes(d, F_BYTES, tlp, tlp_len);
+//       wcx_record_u64(d, F_SEQ, seq);
+//       wcx_record_end(d, start_fs, end_fs, !lcrc_ok);
+//   }
 
 #ifndef WCX_DECODER_H
 #define WCX_DECODER_H
@@ -76,6 +107,7 @@
 #include "wcx/arena.h"
 #include "wcx/export.h"
 #include "wcx/sample.h"
+#include "wcx/stream.h"
 
 typedef struct wcx_decoder wcx_decoder;
 
@@ -104,10 +136,23 @@ typedef struct wcx_decoder_class {
     size_t arena_block_bytes;                  // 0: WCX_DEFAULT_ARENA_BLOCK
     size_t arena_max_bytes;                    // string bytes per call; 0: WCX_DEFAULT_ARENA_MAX
     bool (*init)(wcx_decoder *d, void *state); // may be NULL
-    void (*on_sample)(wcx_decoder *d, void *state, const wcx_sample *s); // required
-    void (*on_flush)(wcx_decoder *d, void *state);                       // may be NULL
-    void (*fini)(wcx_decoder *d, void *state);                           // may be NULL
-    WcDecoderCreateFn create; // a one-line trampoline to wcx_decoder_create
+    // Required for a class that reads signals; NULL for one that declares inputs.
+    void (*on_sample)(wcx_decoder *d, void *state, const wcx_sample *s);
+    void (*on_flush)(wcx_decoder *d, void *state); // may be NULL
+    void (*fini)(wcx_decoder *d, void *state);     // may be NULL
+    WcDecoderCreateFn create;                      // a one-line trampoline to wcx_decoder_create
+    // ── ABI 1.4 streams (zero in classes that have none) ────────────────
+    const wcx_stream_spec *outputs; // manifest "outputs" order
+    size_t output_count;
+    const wcx_stream_spec *inputs; // manifest "inputs" order; then signal_count is 0
+    size_t input_count;
+    // Required for a class that declares inputs: one checked record, in host
+    // order (each input sorted by time, the inputs merged).
+    void (*on_record)(wcx_decoder *d, void *state, const wcx_record_view *r);
+    // Most records one call (feed, feed_record or flush) can produce: the
+    // record queue ceiling. 0 means WCX_DEFAULT_MAX_RECORDS.
+    size_t max_records_per_call;
+    size_t record_arena_max_bytes; // BYTES/STRING per call; 0: WCX_DEFAULT_RECORD_ARENA
 } wcx_decoder_class;
 
 // ── the ABI callbacks ──────────────────────────────────────────────────────
@@ -123,9 +168,15 @@ int32_t wcx_decoder_feed(WcDecoderHandle handle, const WcSample *sample,
 int32_t wcx_decoder_flush(WcDecoderHandle handle, WcTransaction *out_transactions,
                           size_t *inout_count);
 void wcx_decoder_destroy(WcDecoderHandle handle);
+// ABI 1.4 (WcDecoderStreams).
+int32_t wcx_decoder_drain_records(WcDecoderHandle handle, WcRecord *out_records,
+                                  size_t *inout_count);
+int32_t wcx_decoder_feed_record(WcDecoderHandle handle, const WcRecord *record,
+                                WcTransaction *out_transactions, size_t *inout_count);
 
 // wavecrux_decoder_register for an array of classes (two-call pattern:
-// NEED_MORE_SLOTS with the count when out_defs is NULL or too small).
+// NEED_MORE_SLOTS with the count when out_defs is NULL or too small). A class
+// that declares outputs or inputs gets WcDecoderDef.streams.
 WCX_NODISCARD int32_t wcx_register(const wcx_decoder_class *const *classes, size_t count,
                                    WcDecoderDef *out_defs, size_t *inout_count);
 
@@ -188,5 +239,30 @@ uint64_t wcx_decoder_now(const wcx_decoder *d);
 // own (not the base arena) must keep that storage until this returns true.
 bool wcx_decoder_batch_delivered(const wcx_decoder *d);
 const wcx_decoder_class *wcx_decoder_class_of(const wcx_decoder *d);
+
+// ── streams, for the callbacks ─────────────────────────────────────────────
+
+// True when the host drains output `output` (config_json "outputs"). A
+// producer may skip building records nobody reads.
+bool wcx_output_requested(const wcx_decoder *d, size_t output);
+// True when input `input` is bound (config_json "inputs").
+bool wcx_input_bound(const wcx_decoder *d, size_t input);
+
+// Builds one record on output `output`: begin, then a setter per field (by
+// index into the output's fields; each copies its value), then end. begin
+// returns false, and the setters and end do nothing, when the output is not
+// requested or the instance is in the error state. A setter of the wrong
+// type for its field, an index out of range, a required field left unset at
+// end, a full record queue or a full byte arena puts the instance into the
+// error state (an internal decoder error, never a silent drop).
+bool wcx_record_begin(wcx_decoder *d, size_t output);
+void wcx_record_u64(wcx_decoder *d, size_t field, uint64_t value);
+void wcx_record_i64(wcx_decoder *d, size_t field, int64_t value);
+void wcx_record_bool(wcx_decoder *d, size_t field, bool value);
+void wcx_record_bytes(wcx_decoder *d, size_t field, const uint8_t *bytes, size_t len);
+// `text` must be UTF-8 (checked); NUL-terminated.
+void wcx_record_string(wcx_decoder *d, size_t field, const char *text);
+// Queues the record. False when nothing was queued.
+bool wcx_record_end(wcx_decoder *d, uint64_t start_fs, uint64_t end_fs, bool is_error);
 
 #endif // WCX_DECODER_H

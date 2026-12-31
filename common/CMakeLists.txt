@@ -18,7 +18,8 @@ add_library(wcx_common STATIC
     src/json_writer.c
     src/manifest.c
     src/sample.c
-    src/str.c)
+    src/str.c
+    src/stream.c)
 target_include_directories(wcx_common PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${WCX_SOURCE_DIR}/include")
@@ -45,7 +46,8 @@ set(_wcx_common_tests
     test_manifest
     test_sample
     test_size
-    test_str)
+    test_str
+    test_stream)
 foreach(t IN LISTS _wcx_common_tests)
     wcx_add_unit_test(common.${t} common_${t} "${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.c" wcx_common)
 endforeach()
@@ -70,3 +72,13 @@ wcx_add_decoder(
     UNIT_TESTS   tests/plugins/test_echo_lifecycle.c
     FIXTURES_DIR tests/plugins/fixtures
     FUZZ_TARGET  tests/plugins/fuzz/fuzz_echo.c)
+
+# ABI 1.4 streams: a reader of pcie.tlp and a test.counter producer and
+# relay, the end of a chain inside this repository.
+wcx_add_decoder(
+    NAME         stream_echo
+    ID           test.pcie_tlp_echo
+    SOURCES      tests/plugins/stream_echo_plugin.c
+    UNIT_TESTS   tests/plugins/test_stream_lifecycle.c
+    FUZZ_TARGET  tests/plugins/stream_fuzz/fuzz_stream_echo.c
+    FUZZ_SMOKE_ONLY)

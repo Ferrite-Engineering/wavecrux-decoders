@@ -40,7 +40,7 @@ struct wcx_decoder {
     wcx_arena arena;
     wcx_emit_queue queue;
     call_phase phase;
-    uint64_t pending_fp; // fingerprint of the sample whose batch is pending
+    uint64_t pending_fp; // fingerprint of the sample (or record) whose batch is pending
     bool have_ts;
     uint64_t last_ts;
     uint64_t now_fs;
@@ -52,7 +52,26 @@ struct wcx_decoder {
     bool error_emitted;
     char err_label[WCX_ERROR_MAX];
     char err_fields[ERR_FIELDS_CAP];
+    // ABI 1.4 streams.
+    bool requested[WCX_MAX_STREAM_PORTS]; // outputs the host drains
+    bool bound[WCX_MAX_STREAM_PORTS];     // inputs the host binds
+    bool produces;                        // at least one output requested: `records` is live
+    wcx_record_queue records;
+    bool rec_open; // a record is being built (wcx_record_begin .. _end)
+    size_t rec_port;
+    WcValue *rec_values;
+    bool have_rec_ts;
+    uint64_t last_rec_start;
+    uint64_t last_rec_end;
 };
+
+// WcDecoderDef.streams for every class that declares outputs or inputs.
+static const WcDecoderStreams k_streams = {sizeof(WcDecoderStreams), 0u, wcx_decoder_drain_records,
+                                           wcx_decoder_feed_record};
+
+static bool is_reader(const wcx_decoder_class *cls) {
+    return cls->input_count > 0;
+}
 
 static const char k_fallback_fields[] = "{\"error\":\"decoder error\"}";
 
@@ -114,6 +133,7 @@ static void destroy_decoder(wcx_decoder *d) {
     wcx_config_free(&d->config);
     wcx_emit_free(&d->queue);
     wcx_arena_free(&d->arena);
+    wcx_record_queue_free(&d->records);
     free(d->state);
     d->magic = 0;
     free(d);
@@ -128,11 +148,97 @@ static void check_manifest(wcx_decoder *d) {
     }
     wcx_error err = {{0}};
     if (!wcx_manifest_parse(m, d->cls->manifest_json, &err) ||
-        !wcx_manifest_check_signals(m, d->cls->signals, d->cls->signal_count, &err)) {
+        !wcx_manifest_check_signals(m, d->cls->signals, d->cls->signal_count, &err) ||
+        !wcx_manifest_check_streams(m, d->cls->outputs, d->cls->output_count, d->cls->inputs,
+                                    d->cls->input_count, &err)) {
         wcx_decoder_fail(d, "internal decoder error: %s", err.msg);
     }
     wcx_manifest_free(m);
     free(m);
+}
+
+// The name of the first member of config object `obj` that names none of
+// `specs`, or NULL when every member names one.
+static const char *unknown_port(wcx_decoder *d, size_t obj, const wcx_stream_spec *specs,
+                                size_t n) {
+    const wcx_jdoc *doc = &d->config.doc;
+    if (obj == WCX_JSON_NONE) {
+        return NULL;
+    }
+    size_t key = obj + 1;
+    for (uint32_t i = 0; i < doc->toks[obj].size; i++) {
+        bool known = false;
+        for (size_t k = 0; k < n && !known; k++) {
+            known = wcx_jdoc_string_equals(doc, key, specs[k].name);
+        }
+        if (!known) {
+            char name[64] = {0};
+            if (!wcx_jdoc_string(doc, key, name, sizeof name, NULL)) {
+                return "(a long name)";
+            }
+            return wcx_arena_strdup(&d->arena, name);
+        }
+        key = doc->toks[key + 1].next;
+    }
+    return NULL;
+}
+
+// ABI 1.4: which outputs the host drains and which inputs it binds.
+static bool configure_streams(wcx_decoder *d) {
+    const wcx_decoder_class *cls = d->cls;
+    const char *bad = unknown_port(d, d->config.outputs, cls->outputs, cls->output_count);
+    if (bad != NULL) {
+        wcx_decoder_fail(d,
+                         "configuration requests output \"%s\", which this decoder does not "
+                         "declare",
+                         bad);
+        return false;
+    }
+    size_t max_fields = 0;
+    for (size_t i = 0; i < cls->output_count; i++) {
+        d->requested[i] = wcx_config_output_requested(&d->config, cls->outputs[i].name);
+        if (d->requested[i]) {
+            d->produces = true;
+            max_fields =
+                cls->outputs[i].field_count > max_fields ? cls->outputs[i].field_count : max_fields;
+        }
+    }
+    if (is_reader(cls)) {
+        if (!wcx_config_has_inputs(&d->config)) {
+            fail_with(d, "this decoder reads another decoder's records, which needs WaveCrux "
+                         "2.1 or later");
+            return false;
+        }
+        bad = unknown_port(d, d->config.inputs, cls->inputs, cls->input_count);
+        if (bad != NULL) {
+            wcx_decoder_fail(d,
+                             "configuration binds input \"%s\", which this decoder does not "
+                             "declare",
+                             bad);
+            return false;
+        }
+        for (size_t i = 0; i < cls->input_count; i++) {
+            d->bound[i] = wcx_config_input_bound(&d->config, cls->inputs[i].name);
+            if (!d->bound[i] && !cls->inputs[i].optional) {
+                wcx_decoder_fail(d, "input \"%s\" is required but not bound", cls->inputs[i].name);
+                return false;
+            }
+        }
+    }
+    if (d->produces) {
+        const size_t ceiling =
+            cls->max_records_per_call != 0 ? cls->max_records_per_call : WCX_DEFAULT_MAX_RECORDS;
+        size_t arena_max = cls->record_arena_max_bytes != 0 ? cls->record_arena_max_bytes
+                                                            : WCX_DEFAULT_RECORD_ARENA;
+        arena_max = arena_max < WCX_RECORD_ARENA_CEILING ? arena_max : WCX_RECORD_ARENA_CEILING;
+        const size_t block =
+            WCX_DEFAULT_RECORD_BLOCK < arena_max ? WCX_DEFAULT_RECORD_BLOCK : arena_max;
+        if (!wcx_record_queue_init(&d->records, ceiling, max_fields, block, arena_max)) {
+            fail_with(d, "out of memory starting the record queue");
+            return false;
+        }
+    }
+    return true;
 }
 
 static void configure(wcx_decoder *d, const char *config_json) {
@@ -154,6 +260,9 @@ static void configure(wcx_decoder *d, const char *config_json) {
         fail_with(d, err.msg);
         return;
     }
+    if (!configure_streams(d)) {
+        return;
+    }
     if (d->cls->init != NULL) {
         d->init_called = true;
         d->in_init = true;
@@ -166,7 +275,13 @@ static void configure(wcx_decoder *d, const char *config_json) {
 }
 
 WcDecoderHandle wcx_decoder_create(const wcx_decoder_class *cls, const char *config_json) {
-    if (cls == NULL || cls->on_sample == NULL) {
+    // A class reads signals (on_sample) or records (on_record, and then no
+    // signals), never both; its stream tables fit the fixed per-instance flags.
+    if (cls == NULL ||
+        (is_reader(cls) ? cls->on_record == NULL || cls->inputs == NULL || cls->signal_count > 0
+                        : cls->on_sample == NULL) ||
+        cls->input_count > WCX_MAX_STREAM_PORTS || cls->output_count > WCX_MAX_STREAM_PORTS ||
+        (cls->output_count > 0 && cls->outputs == NULL)) {
         return NULL;
     }
     wcx_decoder *d = calloc(1, sizeof *d);
@@ -179,6 +294,8 @@ WcDecoderHandle wcx_decoder_create(const wcx_decoder_class *cls, const char *con
     d->config.bindings = WCX_JSON_NONE;
     d->config.parameters = WCX_JSON_NONE;
     d->config.options = WCX_JSON_NONE;
+    d->config.outputs = WCX_JSON_NONE;
+    d->config.inputs = WCX_JSON_NONE;
     const size_t ceiling = cls->max_transactions_per_call != 0 ? cls->max_transactions_per_call
                                                                : WCX_DEFAULT_MAX_TRANSACTIONS;
     const size_t block =
@@ -239,7 +356,20 @@ static void begin_call(wcx_decoder *d) {
     if (d->batch_delivered) {
         wcx_arena_reset(&d->arena);
     }
+    wcx_record_queue_begin(&d->records);
+    d->rec_open = false;
     d->in_call = true;
+}
+
+// Ends a callback: a record begun and never ended is a decoder bug.
+static void end_call(wcx_decoder *d) {
+    if (d->rec_open) {
+        d->rec_open = false;
+        wcx_record_queue_cancel(&d->records);
+        fail_with(d, "internal decoder error: a record was begun and not ended");
+    }
+    emit_error_if_needed(d);
+    d->in_call = false;
 }
 
 static bool validate_sample(wcx_decoder *d, const WcSample *s) {
@@ -248,6 +378,10 @@ static bool validate_sample(wcx_decoder *d, const WcSample *s) {
     }
     if (d->phase == PHASE_FLUSHED) {
         fail_with(d, "the host fed a sample after flush");
+        return false;
+    }
+    if (is_reader(d->cls)) {
+        fail_with(d, "the host fed signal samples to a decoder that reads records");
         return false;
     }
     wcx_error err = {{0}};
@@ -285,8 +419,7 @@ int32_t wcx_decoder_feed(WcDecoderHandle handle, const WcSample *sample,
         const wcx_sample view = {sample->timestamp_fs, sample->bits_ptr, &d->layout};
         d->cls->on_sample(d, d->state, &view);
     }
-    emit_error_if_needed(d);
-    d->in_call = false;
+    end_call(d);
     const int32_t rc = wcx_emit_drain(&d->queue, out_transactions, inout_count);
     if (rc == WC_DECODER_NEED_MORE_SLOTS) {
         d->phase = PHASE_PENDING_FEED;
@@ -310,12 +443,268 @@ int32_t wcx_decoder_flush(WcDecoderHandle handle, WcTransaction *out_transaction
         if (!already_flushed && !d->failed && d->cls->on_flush != NULL) {
             d->cls->on_flush(d, d->state);
         }
-        emit_error_if_needed(d);
-        d->in_call = false;
+        end_call(d);
     }
     const int32_t rc = wcx_emit_drain(&d->queue, out_transactions, inout_count);
     d->phase = rc == WC_DECODER_NEED_MORE_SLOTS ? PHASE_PENDING_FLUSH : PHASE_FLUSHED;
     return rc;
+}
+
+// ── ABI 1.4: records ────────────────────────────────────────────────────────
+
+// FNV-1a over what identifies a record, for recognising the host's retry
+// after NEED_MORE_SLOTS (as `fingerprint` does for samples). Byte values are
+// hashed only within WCX_MAX_VALUE_BYTES; the record is checked afterwards.
+static uint64_t record_fingerprint(const WcRecord *r) {
+    uint64_t h = 0xcbf29ce484222325u;
+    if (r == NULL) {
+        return h;
+    }
+    const uint64_t head[4] = {r->start_fs, r->end_fs, ((uint64_t)r->value_count << 32u) | r->port,
+                              r->flags};
+    for (size_t w = 0; w < 4u; w++) {
+        for (unsigned i = 0; i < 8u; i++) {
+            h = (h ^ (uint8_t)(head[w] >> (8u * i))) * 0x100000001b3u;
+        }
+    }
+    if (r->values == NULL) {
+        return h;
+    }
+    for (uint32_t v = 0; v < r->value_count && v < WCX_MAX_STREAM_FIELDS; v++) {
+        const WcValue *val = &r->values[v];
+        const uint64_t words[3] = {val->kind, val->u64, val->len};
+        for (size_t w = 0; w < 3u; w++) {
+            for (unsigned i = 0; i < 8u; i++) {
+                h = (h ^ (uint8_t)(words[w] >> (8u * i))) * 0x100000001b3u;
+            }
+        }
+        if (val->ptr != NULL && val->len <= WCX_MAX_VALUE_BYTES) {
+            for (uint64_t i = 0; i < val->len; i++) {
+                h = (h ^ val->ptr[i]) * 0x100000001b3u;
+            }
+        }
+    }
+    return h;
+}
+
+static bool validate_record(wcx_decoder *d, const WcRecord *r) {
+    if (d->failed) {
+        return false;
+    }
+    if (d->phase == PHASE_FLUSHED) {
+        fail_with(d, "the host fed a record after flush");
+        return false;
+    }
+    if (!is_reader(d->cls)) {
+        fail_with(d, "the host fed a record to a decoder that reads signals");
+        return false;
+    }
+    if (r == NULL) {
+        fail_with(d, "the host passed no record");
+        return false;
+    }
+    if (r->port >= d->cls->input_count || !d->bound[r->port]) {
+        wcx_decoder_fail(d, "the host fed a record on input %u, which is not bound",
+                         (unsigned)r->port);
+        return false;
+    }
+    wcx_error err = {{0}};
+    if (!wcx_record_check(&d->cls->inputs[r->port], r, &err)) {
+        fail_with(d, err.msg);
+        return false;
+    }
+    // Host order: by (start_fs, end_fs), compared unsigned.
+    if (d->have_rec_ts && (r->start_fs < d->last_rec_start ||
+                           (r->start_fs == d->last_rec_start && r->end_fs < d->last_rec_end))) {
+        wcx_decoder_fail(d, "record times went backwards (%llu fs after %llu fs)",
+                         (unsigned long long)r->start_fs, (unsigned long long)d->last_rec_start);
+        return false;
+    }
+    return true;
+}
+
+int32_t wcx_decoder_feed_record(WcDecoderHandle handle, const WcRecord *record,
+                                WcTransaction *out_transactions, size_t *inout_count) {
+    wcx_decoder *d = from_handle(handle);
+    if (d == NULL || inout_count == NULL) {
+        return WC_DECODER_ERR;
+    }
+    if (d->phase == PHASE_PENDING_FEED && record_fingerprint(record) == d->pending_fp) {
+        // The host's retry with a larger buffer: deliver, do not decode.
+        const int32_t rc = wcx_emit_drain(&d->queue, out_transactions, inout_count);
+        d->phase = rc == WC_DECODER_NEED_MORE_SLOTS ? PHASE_PENDING_FEED : PHASE_IDLE;
+        return rc;
+    }
+    begin_call(d);
+    if (record != NULL) {
+        d->now_fs = record->start_fs;
+    }
+    if (validate_record(d, record) && record != NULL) {
+        d->have_rec_ts = true;
+        d->last_rec_start = record->start_fs;
+        d->last_rec_end = record->end_fs;
+        d->last_ts = record->start_fs;
+        const wcx_record_view view = {record->start_fs, record->end_fs,
+                                      record->port,     (record->flags & WC_RECORD_ERROR) != 0,
+                                      record->values,   record->value_count};
+        d->cls->on_record(d, d->state, &view);
+    }
+    end_call(d);
+    const int32_t rc = wcx_emit_drain(&d->queue, out_transactions, inout_count);
+    if (rc == WC_DECODER_NEED_MORE_SLOTS) {
+        d->phase = PHASE_PENDING_FEED;
+        d->pending_fp = record_fingerprint(record);
+    } else if (d->phase != PHASE_FLUSHED) {
+        d->phase = PHASE_IDLE;
+    }
+    return rc;
+}
+
+int32_t wcx_decoder_drain_records(WcDecoderHandle handle, WcRecord *out_records,
+                                  size_t *inout_count) {
+    wcx_decoder *d = from_handle(handle);
+    if (d == NULL || inout_count == NULL) {
+        return WC_DECODER_ERR;
+    }
+    if (!d->produces) {
+        *inout_count = 0; // nothing requested: nothing queued
+        return WC_DECODER_OK;
+    }
+    wcx_record_queue_begin(&d->records);
+    return wcx_record_queue_drain(&d->records, out_records, inout_count);
+}
+
+bool wcx_output_requested(const wcx_decoder *d, size_t output) {
+    return d != NULL && output < d->cls->output_count && output < WCX_MAX_STREAM_PORTS &&
+           d->requested[output];
+}
+
+bool wcx_input_bound(const wcx_decoder *d, size_t input) {
+    return d != NULL && input < d->cls->input_count && input < WCX_MAX_STREAM_PORTS &&
+           d->bound[input];
+}
+
+bool wcx_record_begin(wcx_decoder *d, size_t output) {
+    if (d == NULL || d->failed || !wcx_output_requested(d, output)) {
+        return false;
+    }
+    if (!d->in_call || d->rec_open) {
+        fail_with(d, d->rec_open ? "internal decoder error: a record was begun twice"
+                                 : "internal decoder error: wcx_record_begin called outside a "
+                                   "callback");
+        return false;
+    }
+    const wcx_stream_spec *out = &d->cls->outputs[output];
+    d->rec_values = wcx_record_queue_open(&d->records, (uint32_t)output, out->field_count);
+    if (d->rec_values == NULL) {
+        wcx_decoder_fail(d, "more than %lu records from one call; decoding stopped",
+                         (unsigned long)d->records.ceiling);
+        return false;
+    }
+    d->rec_open = true;
+    d->rec_port = output;
+    return true;
+}
+
+// The value slot of field `field` of the open record when it is of `type`;
+// NULL (after failing the instance for a misuse) otherwise.
+static WcValue *record_slot(wcx_decoder *d, size_t field, wcx_field_type type) {
+    if (d == NULL || !d->rec_open || d->failed) {
+        return NULL;
+    }
+    const wcx_stream_spec *out = &d->cls->outputs[d->rec_port];
+    if (field >= out->field_count || out->fields[field].type != type) {
+        wcx_decoder_fail(d,
+                         "internal decoder error: field %lu of output \"%s\" set with the "
+                         "wrong type",
+                         (unsigned long)field, out->name);
+        d->rec_open = false;
+        wcx_record_queue_cancel(&d->records);
+        return NULL;
+    }
+    WcValue *v = &d->rec_values[field];
+    v->kind = (uint32_t)type;
+    return v;
+}
+
+void wcx_record_u64(wcx_decoder *d, size_t field, uint64_t value) {
+    WcValue *v = record_slot(d, field, WCX_FIELD_U64);
+    if (v != NULL) {
+        v->u64 = value;
+    }
+}
+
+void wcx_record_i64(wcx_decoder *d, size_t field, int64_t value) {
+    WcValue *v = record_slot(d, field, WCX_FIELD_I64);
+    if (v != NULL) {
+        memcpy(&v->u64, &value, sizeof value); // two's complement bit pattern
+    }
+}
+
+void wcx_record_bool(wcx_decoder *d, size_t field, bool value) {
+    WcValue *v = record_slot(d, field, WCX_FIELD_BOOL);
+    if (v != NULL) {
+        v->u64 = value ? 1u : 0u;
+    }
+}
+
+static void record_bytes_of(wcx_decoder *d, size_t field, wcx_field_type type, const void *bytes,
+                            size_t len) {
+    WcValue *v = record_slot(d, field, type);
+    if (v == NULL) {
+        return;
+    }
+    const uint8_t *copy = (uint64_t)len <= WCX_MAX_VALUE_BYTES
+                              ? wcx_record_queue_copy(&d->records, bytes, len)
+                              : NULL;
+    if (copy == NULL) {
+        v->kind = WC_VALUE_ABSENT;
+        d->rec_open = false;
+        wcx_record_queue_cancel(&d->records);
+        wcx_decoder_fail(d, "the decoder ran out of record space (limit %lu bytes per call)",
+                         (unsigned long)d->records.arena.ceiling);
+        return;
+    }
+    v->ptr = copy;
+    v->len = len;
+}
+
+void wcx_record_bytes(wcx_decoder *d, size_t field, const uint8_t *bytes, size_t len) {
+    record_bytes_of(d, field, WCX_FIELD_BYTES, bytes, len);
+}
+
+void wcx_record_string(wcx_decoder *d, size_t field, const char *text) {
+    const char *s = text != NULL ? text : "";
+    const size_t len = strlen(s);
+    if (!wcx_utf8_valid(s, len)) {
+        if (d != NULL && d->rec_open) {
+            d->rec_open = false;
+            wcx_record_queue_cancel(&d->records);
+            fail_with(d, "internal decoder error: a record string is not UTF-8");
+        }
+        return;
+    }
+    record_bytes_of(d, field, WCX_FIELD_STRING, s, len);
+}
+
+bool wcx_record_end(wcx_decoder *d, uint64_t start_fs, uint64_t end_fs, bool is_error) {
+    if (d == NULL || !d->rec_open || d->failed) {
+        return false;
+    }
+    d->rec_open = false;
+    const wcx_stream_spec *out = &d->cls->outputs[d->rec_port];
+    for (size_t f = 0; f < out->field_count; f++) {
+        if (d->rec_values[f].kind == WC_VALUE_ABSENT && !out->fields[f].optional) {
+            wcx_record_queue_cancel(&d->records);
+            wcx_decoder_fail(d,
+                             "internal decoder error: required field \"%s\" of output \"%s\" "
+                             "was not set",
+                             out->fields[f].name, out->name);
+            return false;
+        }
+    }
+    wcx_record_queue_commit(&d->records, start_fs, end_fs, is_error ? WC_RECORD_ERROR : 0u);
+    return true;
 }
 
 int32_t wcx_register(const wcx_decoder_class *const *classes, size_t count, WcDecoderDef *out_defs,
@@ -340,6 +729,9 @@ int32_t wcx_register(const wcx_decoder_class *const *classes, size_t count, WcDe
         out_defs[i].feed = wcx_decoder_feed;
         out_defs[i].flush = wcx_decoder_flush;
         out_defs[i].destroy = wcx_decoder_destroy;
+        if (cls->output_count > 0 || cls->input_count > 0) {
+            out_defs[i].streams = &k_streams;
+        }
     }
     *inout_count = count;
     return WC_DECODER_OK;

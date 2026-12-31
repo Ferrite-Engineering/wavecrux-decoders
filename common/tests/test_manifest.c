@@ -161,6 +161,200 @@ WCX_TEST(too_many_signals) {
     WCX_CHECK(!parses(json));
 }
 
+// ── ABI 1.4 streams (_decodeStreamPorts, _decodeStreamFields) ────────────────
+
+static const char k_streams_json[] =
+    "{\"outputs\":[{\"name\":\"tlp\",\"stream\":\"pcie.tlp\",\"version\":1,\"fields\":["
+    "{\"name\":\"bytes\",\"type\":\"bytes\"},"
+    "{\"name\":\"seq\",\"type\":\"u64\",\"description\":\"d\",\"optional\":false},"
+    "{\"name\":\"t\",\"type\":\"i64\",\"unit\":\"fs\"},"
+    "{\"name\":\"ok\",\"type\":\"bool\",\"unit\":null,\"optional\":null},"
+    "{\"name\":\"n2\",\"type\":\"string\",\"optional\":true}]},"
+    "{\"name\":\"x_2\",\"stream\":\"a1.b_c.d\",\"version\":7,\"fields\":[]}],"
+    "\"inputs\":null}";
+
+WCX_TEST(stream_ports_parse) {
+    wcx_manifest m;
+    wcx_error err = {{0}};
+    WCX_REQUIRE(wcx_manifest_parse(&m, k_streams_json, &err));
+    WCX_REQUIRE(m.output_count == 2);
+    WCX_CHECK_EQ_U64(m.input_count, 0);
+    WCX_CHECK_EQ_U64(m.outputs[0].version, 1);
+    WCX_CHECK_EQ_U64(m.outputs[0].field_count, 5);
+    WCX_CHECK_EQ_U64(m.outputs[1].field_count, 0);
+    WCX_CHECK_EQ_U64(m.outputs[1].version, 7);
+    WCX_CHECK_EQ_U64(m.fields[0].type, WCX_FIELD_BYTES);
+    WCX_CHECK_EQ_U64(m.fields[2].type, WCX_FIELD_I64);
+    WCX_CHECK(wcx_jdoc_string_equals(&m.doc, m.fields[2].unit, "fs"));
+    WCX_CHECK_EQ_U64(m.fields[3].unit, WCX_JSON_NONE); // null -> none
+    WCX_CHECK(!m.fields[3].optional);                  // null -> false
+    WCX_CHECK(m.fields[4].optional);
+
+    static const wcx_field_spec fields[] = {
+        {"bytes", WCX_FIELD_BYTES, false, NULL}, {"seq", WCX_FIELD_U64, false, NULL},
+        {"t", WCX_FIELD_I64, false, "fs"},       {"ok", WCX_FIELD_BOOL, false, NULL},
+        {"n2", WCX_FIELD_STRING, true, NULL},
+    };
+    wcx_stream_spec outs[] = {{"tlp", "pcie.tlp", 1, fields, 5, false},
+                              {"x_2", "a1.b_c.d", 7, NULL, 0, false}};
+    WCX_CHECK(wcx_manifest_check_streams(&m, outs, 2, NULL, 0, &err));
+    // Every mismatch is refused: count, name, stream, version, a field's
+    // name, type, unit (either way) and optional flag.
+    WCX_CHECK(!wcx_manifest_check_streams(&m, outs, 1, NULL, 0, &err));
+    WCX_CHECK_STR_EQ(err.msg, "decoder outputs table has 1 entries but its manifest declares 2");
+    outs[1].name = "x_3";
+    WCX_CHECK(!wcx_manifest_check_streams(&m, outs, 2, NULL, 0, &err));
+    WCX_CHECK_STR_EQ(err.msg,
+                     "decoder outputs table entry 1 does not match manifest entry \"x_2\"");
+    outs[1].name = "x_2";
+    outs[1].stream = "a1.b_c";
+    WCX_CHECK(!wcx_manifest_check_streams(&m, outs, 2, NULL, 0, &err));
+    outs[1].stream = "a1.b_c.d";
+    outs[1].version = 8;
+    WCX_CHECK(!wcx_manifest_check_streams(&m, outs, 2, NULL, 0, &err));
+    outs[1].version = 7;
+    // One field changed at a time: name, type, unit (both ways), optional.
+    for (unsigned change = 0; change < 6u; change++) {
+        wcx_field_spec changed[5];
+        memcpy(changed, fields, sizeof changed);
+        switch (change) {
+            case 0:
+                changed[1].name = "sequence";
+                break;
+            case 1:
+                changed[1].type = WCX_FIELD_I64;
+                break;
+            case 2:
+                changed[2].unit = "ps";
+                break;
+            case 3:
+                changed[2].unit = NULL;
+                break;
+            case 4:
+                changed[0].unit = "byte";
+                break;
+            default:
+                changed[4].optional = false;
+                break;
+        }
+        const wcx_stream_spec one[] = {{"tlp", "pcie.tlp", 1, changed, 5, false}, outs[1]};
+        if (wcx_manifest_check_streams(&m, one, 2, NULL, 0, &err)) {
+            WCX_FAIL("field change %u was accepted", change);
+        }
+    }
+    WCX_CHECK(wcx_manifest_check_streams(&m, outs, 2, NULL, 0, &err));
+    // An inputs table the manifest does not have.
+    WCX_CHECK(!wcx_manifest_check_streams(&m, outs, 2, outs, 1, &err));
+    WCX_CHECK_STR_EQ(err.msg, "decoder inputs table has 1 entries but its manifest declares 0");
+    WCX_CHECK(!wcx_manifest_check_streams(NULL, outs, 2, NULL, 0, &err));
+    wcx_manifest_free(&m);
+}
+
+WCX_TEST(stream_inputs_parse) {
+    const char *json = "{\"parameters\":[],\"inputs\":["
+                       "{\"name\":\"tlp\",\"stream\":\"pcie.tlp\",\"version\":1,"
+                       "\"display_name\":\"TLPs\",\"fields\":[{\"name\":\"bytes\",\"type\":"
+                       "\"bytes\"}]},"
+                       "{\"name\":\"peer\",\"stream\":\"pcie.tlp\",\"version\":1,\"optional\":true,"
+                       "\"fields\":[{\"name\":\"bytes\",\"type\":\"bytes\"}]}]}";
+    wcx_manifest m;
+    wcx_error err = {{0}};
+    WCX_REQUIRE(wcx_manifest_parse(&m, json, &err));
+    WCX_REQUIRE(m.input_count == 2);
+    WCX_CHECK(!m.inputs[0].optional);
+    WCX_CHECK(m.inputs[1].optional);
+    WCX_CHECK_EQ_U64(m.inputs[1].first_field, 1);
+    static const wcx_field_spec f[] = {{"bytes", WCX_FIELD_BYTES, false, NULL}};
+    wcx_stream_spec in[] = {{"tlp", "pcie.tlp", 1, f, 1, false},
+                            {"peer", "pcie.tlp", 1, f, 1, true}};
+    WCX_CHECK(wcx_manifest_check_streams(&m, NULL, 0, in, 2, &err));
+    in[1].optional = false;
+    WCX_CHECK(!wcx_manifest_check_streams(&m, NULL, 0, in, 2, &err));
+    WCX_CHECK_STR_EQ(err.msg,
+                     "decoder inputs table entry 1 does not match manifest entry \"peer\"");
+    wcx_manifest_free(&m);
+}
+
+WCX_TEST(stream_ports_reject_what_the_loader_rejects) {
+#define PORT(body) "{\"outputs\":[" body "]}"
+#define F_OK       "\"fields\":[{\"name\":\"a\",\"type\":\"u64\"}]"
+    static const char *const bad[] = {
+        "{\"outputs\":{}}",
+        "{\"inputs\":\"x\"}",
+        PORT("1"),
+        PORT("{\"stream\":\"a.b\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"\",\"stream\":\"a.b\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"Tlp\",\"stream\":\"a.b\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"1x\",\"stream\":\"a.b\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"a-b\",\"stream\":\"a.b\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1," F_OK "},"
+             "{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"ab\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\".a.b\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a..b\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.B\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.1b\",\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":5,\"version\":1," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\"," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":0," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1.0," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":\"1\"," F_OK "}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":{}}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":[1]}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":[{\"type\":\"u64\"}]}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":[{\"name\":\"A\","
+             "\"type\":\"u64\"}]}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":[{\"name\":\"a\","
+             "\"type\":\"u64\"},{\"name\":\"a\",\"type\":\"bool\"}]}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":[{\"name\":\"a\","
+             "\"type\":\"f64\"}]}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":[{\"name\":\"a\"}]}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":[{\"name\":\"a\","
+             "\"type\":\"u64\",\"unit\":1}]}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":[{\"name\":\"a\","
+             "\"type\":\"u64\",\"optional\":\"yes\"}]}"),
+        PORT("{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":[{\"name\":\"a\","
+             "\"type\":\"u64\",\"description\":2}]}"),
+        "{\"inputs\":[{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"optional\":1," F_OK "}]}",
+        "{\"inputs\":[{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"display_name\":[]," F_OK
+        "}]}",
+        // A decoder that declares inputs declares no signals.
+        "{\"signals\":[{\"name\":\"clk\"}],\"inputs\":[{\"name\":\"t\",\"stream\":\"a.b\","
+        "\"version\":1," F_OK "}]}",
+        "{\"optional_signals\":[{\"name\":\"v\"}],\"inputs\":[{\"name\":\"t\",\"stream\":\"a.b\","
+        "\"version\":1," F_OK "}]}",
+    };
+#undef PORT
+#undef F_OK
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        if (parses(bad[i])) {
+            WCX_FAIL("accepted invalid manifest #%lu: %s", (unsigned long)i, bad[i]);
+        }
+    }
+    // An output and an input may share a name: the lists are separate.
+    WCX_CHECK(parses("{\"outputs\":[{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,\"fields\":"
+                     "[]}],\"inputs\":[{\"name\":\"t\",\"stream\":\"a.b\",\"version\":1,"
+                     "\"fields\":[]}]}"));
+}
+
+WCX_TEST(too_many_ports) {
+    char json[4096] = "{\"outputs\":[";
+    size_t used = strlen(json);
+    for (unsigned i = 0; i <= WCX_MAX_STREAM_PORTS; i++) {
+        char entry[96] = {0};
+        WCX_IGNORE(wcx_str_format(entry, sizeof entry,
+                                  "%s{\"name\":\"o%u\",\"stream\":\"a.b\",\"version\":1,"
+                                  "\"fields\":[]}",
+                                  i == 0 ? "" : ",", i));
+        memcpy(json + used, entry, strlen(entry) + 1u); /* keeps json terminated */
+        used += strlen(entry);
+    }
+    memcpy(json + used, "]}", 3);
+    WCX_CHECK(!parses(json));
+}
+
 int main(void) {
     wcx_test t = WCX_TEST_INIT;
     WCX_RUN(&t, full_manifest);
@@ -168,5 +362,9 @@ int main(void) {
     WCX_RUN(&t, auto_bind_names);
     WCX_RUN(&t, rejects_what_the_loader_rejects);
     WCX_RUN(&t, too_many_signals);
+    WCX_RUN(&t, stream_ports_parse);
+    WCX_RUN(&t, stream_inputs_parse);
+    WCX_RUN(&t, stream_ports_reject_what_the_loader_rejects);
+    WCX_RUN(&t, too_many_ports);
     return wcx_test_finish(&t);
 }

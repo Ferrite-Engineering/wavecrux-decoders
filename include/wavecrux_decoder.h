@@ -11,7 +11,7 @@
 // ABI (C, C++, Rust, Zig, …). Authors compile against this header and ship
 // the resulting library.
 //
-// Status: Experimental, ABI version 1.3. This contract follows the
+// Status: Experimental, ABI version 1.4. This contract follows the
 // versioning policy described in `CONTRIBUTING.md` ("Contributing a decoder
 // plugin"). The short version:
 //
@@ -84,7 +84,7 @@ extern "C" {
 // whose MAJOR component does not match the host's MAJOR.
 
 #define WAVECRUX_DECODER_ABI_MAJOR 1
-#define WAVECRUX_DECODER_ABI_MINOR 3
+#define WAVECRUX_DECODER_ABI_MINOR 4
 
 // The combined version word: (MAJOR << 16) | MINOR. Returned by
 // `wavecrux_decoder_abi_version`. Use the helper macros
@@ -163,6 +163,84 @@ typedef struct WcTransaction {
     uint32_t    _reserved0;   // Pad to 8-byte alignment; must be zero.
 } WcTransaction;
 
+// ── streams (ABI 1.4) ─────────────────────────────────────────────────────
+//
+// A decoder may produce typed record streams for other decoders to read, and
+// a decoder may read records instead of signals: a Data Link Layer decoder
+// produces one record per TLP and a TLP decoder reads them. The manifest
+// declares the streams ("outputs" and "inputs", see `manifest_json`); the
+// callbacks are in `WcDecoderStreams`, reached from `WcDecoderDef.streams`.
+//
+// The host runs a chain one instance at a time over the whole decode range:
+// every record an upstream instance produces, through its flush, is collected
+// before the first record reaches a downstream instance. The host copies and
+// checks every record; a reading decoder never sees another plugin's memory.
+
+// Value kinds. A value's kind must be its field's declared type, or
+// WC_VALUE_ABSENT for a field declared "optional".
+#define WC_VALUE_ABSENT 0u  // no value
+#define WC_VALUE_U64    1u  // `u64`: unsigned 64-bit                ("u64")
+#define WC_VALUE_I64    2u  // `u64`: two's complement signed 64-bit ("i64")
+#define WC_VALUE_BOOL   3u  // `u64`: 0 or 1                         ("bool")
+#define WC_VALUE_BYTES  4u  // `ptr`, `len`: raw bytes               ("bytes")
+#define WC_VALUE_STRING 5u  // `ptr`, `len`: UTF-8, no NUL needed    ("string")
+
+// `WcRecord.flags`: the record is a protocol error (for example a packet
+// whose CRC failed). It is still delivered; the stream's documentation says
+// what a reader does with it.
+#define WC_RECORD_ERROR 1u
+
+typedef struct WcValue {
+    uint32_t       kind;        // WC_VALUE_*
+    uint32_t       _reserved0;  // must be zero
+    uint64_t       u64;         // U64, I64, BOOL
+    const uint8_t* ptr;         // BYTES, STRING; may be NULL when len is 0
+    uint64_t       len;         // BYTES, STRING: byte count
+} WcValue;                      // 32 bytes
+
+typedef struct WcRecord {
+    uint64_t       start_fs;    // femtoseconds, as the producer emitted them
+    uint64_t       end_fs;
+    const WcValue* values;      // `value_count` values, in field order
+    uint32_t       value_count;
+    uint32_t       port;        // drain_records: index into "outputs";
+                                // feed_record: index into "inputs"
+    uint32_t       flags;       // WC_RECORD_*
+    uint32_t       _reserved0;  // must be zero
+} WcRecord;                     // 40 bytes
+
+// Producer: hand over the records completed since the previous call, for the
+// outputs named in config_json's "outputs" (and no others). Same buffer
+// contract as `wavecrux_decoder_register`: when the records do not fit, set
+// *inout_count to the number required, write nothing, keep them, and return
+// WC_DECODER_NEED_MORE_SLOTS; the host calls again with a larger buffer
+// before any other call on the handle. Records may be in any order (the host
+// sorts them). Lifetime as for transactions: the records, and the bytes their
+// values point at, stay valid until the next call on the handle.
+typedef int32_t (*WcDecoderDrainRecordsFn)(
+    WcDecoderHandle handle,
+    WcRecord*       out_records,
+    size_t*         inout_count);
+
+// Reader: one record from input `record->port`, with `value_count` equal to
+// that input's field count and values in the INPUT's declared field order
+// (the host maps fields by name). Same transaction buffer contract as `feed`:
+// on WC_DECODER_NEED_MORE_SLOTS the record was not consumed and the host
+// calls again with the same record and a larger buffer. The record and its
+// values are valid for this call only; the host puts a NUL after STRING bytes.
+typedef int32_t (*WcDecoderFeedRecordFn)(
+    WcDecoderHandle  handle,
+    const WcRecord*  record,
+    WcTransaction*   out_transactions,
+    size_t*          inout_count);
+
+typedef struct WcDecoderStreams {
+    uint32_t                struct_size;   // sizeof(WcDecoderStreams)
+    uint32_t                _reserved0;    // must be zero
+    WcDecoderDrainRecordsFn drain_records; // required when "outputs" is declared
+    WcDecoderFeedRecordFn   feed_record;   // required when "inputs" is declared
+} WcDecoderStreams;                        // 24 bytes
+
 // ── lifecycle callback signatures ─────────────────────────────────────────
 //
 // All callbacks are invoked single-threaded per handle. A handle returned
@@ -177,6 +255,17 @@ typedef struct WcTransaction {
 // To emit more transactions than fit, the plugin returns
 // `WC_DECODER_NEED_MORE_SLOTS` and the loader will retry with a larger
 // buffer.
+//
+// Calls on a producing handle: create; for each sample, feed and then, when
+// config_json requests an output, drain_records; flush and then drain_records;
+// destroy. Calls on a reading handle: create; for each record in host order,
+// feed_record and then, when config_json requests an output (a decoder that
+// reads one stream and produces another), drain_records; flush and then, when
+// it requests an output, drain_records; destroy. So a decoder in the middle of
+// a chain never has to hold more than the records one call completes.
+// `feed` is never called on a reading handle. Host order: each input's records
+// sorted by (start_fs, end_fs) compared unsigned, stable in drain order; the
+// inputs merged by the same key, a tie going to the lower input index.
 
 // Construct a decoder instance. `config_json` carries the JSON-encoded
 // configuration for this instance:
@@ -188,7 +277,9 @@ typedef struct WcTransaction {
 //
 // `decoder_id` names the decoder being instantiated, so one `create`
 // shared by several decoders can tell them apart. `options` repeats
-// `parameters`. Returns NULL on construction failure.
+// `parameters`. ABI 1.4 adds "outputs" for a producing decoder a reader is
+// bound to and "inputs" for a reading decoder (see `manifest_json`).
+// Returns NULL on construction failure.
 typedef WcDecoderHandle (*WcDecoderCreateFn)(const char* config_json);
 
 // Feed one sample to the instance. The plugin may write zero or more
@@ -262,6 +353,51 @@ typedef struct WcDecoderDef {
     // are tried after an exact name match and before a fuzzy one; where a
     // suffix matches on several buses, the bus the other signals were found
     // on wins. An older host ignores the key.
+    //
+    // ABI 1.4 adds two optional keys:
+    //
+    //   "outputs": [{"name": "tlp", "stream": "pcie.tlp", "version": 1,
+    //                "fields": [{"name": "bytes",   "type": "bytes"},
+    //                           {"name": "seq",     "type": "u64"},
+    //                           {"name": "lcrc_ok", "type": "bool"}]}]
+    //   "inputs":  [{"name": "tlp", "stream": "pcie.tlp", "version": 1,
+    //                "fields": [{"name": "bytes", "type": "bytes"}]},
+    //               {"name": "peer", "stream": "pcie.tlp", "version": 1,
+    //                "optional": true,
+    //                "fields": [{"name": "bytes", "type": "bytes"}]}]
+    //
+    // Types: "u64", "i64", "bool", "bytes", "string". A field may add a "unit"
+    // string (compared exactly, never converted), "optional": true (its value
+    // may be absent) and "description". Names match [a-z][a-z0-9_]* and are
+    // unique in their list; "stream" is two or more dot-separated lowercase
+    // segments; "version" is an integer from 1. An input may add "display_name"
+    // and "optional": true (it may be left unbound).
+    //
+    // The host binds an input to one output of one other decoder instance,
+    // chosen by the user, only when the stream and version are equal and:
+    //   - every input field that exists in the output (by name) has the same
+    //     type and unit there, whether or not either side declares it optional;
+    //   - every input field that is not optional exists in the output and is
+    //     not optional there.
+    // An optional input field missing from the output is delivered as
+    // WC_VALUE_ABSENT. A reader therefore only ever sees a value of its field's
+    // declared type, or WC_VALUE_ABSENT for a field it declared optional.
+    // An output may gain fields in a later release under the same version;
+    // removing a field, changing its type or unit, or making it optional needs
+    // a new version.
+    //
+    // A decoder that declares "inputs" declares no signals. Its config_json
+    // carries "inputs": {"<input>": true | false} (whether it is bound) and no
+    // signal bindings. A producing decoder's config_json carries
+    // "outputs": {"<output>": true}, naming the outputs the host will drain; it
+    // queues records only for those. A reading decoder whose config_json has
+    // no "inputs" key is running in a host older than ABI 1.4 and should say so
+    // in one error transaction from flush.
+    //
+    // A manifest that declares "outputs" or "inputs" from a plugin reporting a
+    // MINOR version below 4 is invalid. A decoder declaring "outputs" must
+    // provide `drain_records`; one declaring "inputs" must provide
+    // `feed_record`.
     const char* manifest_json;
 
     // Lifecycle callbacks. All are required in ABI 1.0.
@@ -270,10 +406,13 @@ typedef struct WcDecoderDef {
     WcDecoderFlushFn   flush;
     WcDecoderDestroyFn destroy;
 
-    // Reserved trailing fields default to NULL/zero in older plugins.
-    // ABI 1.0 reserves these for future MINOR additions — plugins should
-    // initialize them to zero.
-    void*    _reserved0;
+    // ABI 1.4: the decoder's stream callbacks, or NULL when it declares no
+    // "outputs" or "inputs". The host reads this field only from a plugin
+    // that reports MINOR 4 or later. Static storage, like the strings above.
+    const WcDecoderStreams* streams;
+
+    // Reserved trailing field; defaults to zero in older plugins. Reserved
+    // for a future MINOR addition: plugins should initialize it to zero.
     uint64_t _reserved1;
 } WcDecoderDef;
 

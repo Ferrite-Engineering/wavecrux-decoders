@@ -56,7 +56,7 @@ WCX_TEST(ten_decoders_register_in_spec_order) {
         WCX_CHECK_STR_EQ(defs[i].display_name, k_expected[i].name);
         WCX_CHECK(defs[i].create != NULL && defs[i].feed != NULL && defs[i].flush != NULL &&
                   defs[i].destroy != NULL);
-        WCX_CHECK(defs[i]._reserved0 == NULL && defs[i]._reserved1 == 0);
+        WCX_CHECK(defs[i].streams == NULL && defs[i]._reserved1 == 0);
     }
 }
 

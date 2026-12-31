@@ -28,7 +28,7 @@ import urllib.request
 UPSTREAM_URL = (
     "https://raw.githubusercontent.com/Ferrite-Engineering/wavecrux/main/include/wavecrux_decoder.h"
 )
-VENDORED_SHA256 = "89f9dcddda77a141fa63a00fa2c28b6ab43386dfda47595215b6488dcce494f7"
+VENDORED_SHA256 = "73c05e7b8c128d48e4bb4279db2ec741c059d1275f1bccca19948ea2f8e4a892"
 LOCAL = pathlib.Path(__file__).resolve().parent.parent / "include" / "wavecrux_decoder.h"
 
 

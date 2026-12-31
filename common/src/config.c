@@ -22,6 +22,8 @@ void wcx_config_free(wcx_config *cfg) {
     cfg->bindings = WCX_JSON_NONE;
     cfg->parameters = WCX_JSON_NONE;
     cfg->options = WCX_JSON_NONE;
+    cfg->outputs = WCX_JSON_NONE;
+    cfg->inputs = WCX_JSON_NONE;
 }
 
 // Checks that `key` is absent or of `type`; stores its token in *slot.
@@ -54,6 +56,25 @@ static bool check_bindings(const wcx_config *cfg, wcx_error *err) {
             return false;
         }
         key = d->toks[value].next;
+    }
+    return true;
+}
+
+// ABI 1.4 "outputs" / "inputs": every value true or false.
+static bool check_flags(const wcx_config *cfg, size_t obj, const char *key, wcx_error *err) {
+    if (obj == WCX_JSON_NONE) {
+        return true;
+    }
+    const wcx_jdoc *d = &cfg->doc;
+    size_t k = obj + 1;
+    for (uint32_t i = 0; i < d->toks[obj].size; i++) {
+        const size_t value = k + 1;
+        const wcx_jtype t = d->toks[value].type;
+        if (t != WCX_JT_TRUE && t != WCX_JT_FALSE) {
+            wcx_error_set(err, "configuration \"%s\" values must be true or false", key);
+            return false;
+        }
+        k = d->toks[value].next;
     }
     return true;
 }
@@ -95,7 +116,10 @@ bool wcx_config_parse(wcx_config *cfg, const char *config_json, wcx_error *err) 
         !top_level(cfg, "signal_bindings", WCX_JT_OBJECT, "an object", &cfg->bindings, err) ||
         !top_level(cfg, "parameters", WCX_JT_OBJECT, "an object", &cfg->parameters, err) ||
         !top_level(cfg, "options", WCX_JT_OBJECT, "an object", &cfg->options, err) ||
-        !check_bindings(cfg, err)) {
+        !top_level(cfg, "outputs", WCX_JT_OBJECT, "an object", &cfg->outputs, err) ||
+        !top_level(cfg, "inputs", WCX_JT_OBJECT, "an object", &cfg->inputs, err) ||
+        !check_bindings(cfg, err) || !check_flags(cfg, cfg->outputs, "outputs", err) ||
+        !check_flags(cfg, cfg->inputs, "inputs", err)) {
         wcx_config_free(cfg);
         return false;
     }
@@ -108,6 +132,26 @@ bool wcx_config_has_decoder_id(const wcx_config *cfg) {
 
 bool wcx_config_decoder_id_is(const wcx_config *cfg, const char *id) {
     return wcx_config_has_decoder_id(cfg) && wcx_jdoc_string_equals(&cfg->doc, cfg->decoder_id, id);
+}
+
+bool wcx_config_has_inputs(const wcx_config *cfg) {
+    return cfg != NULL && cfg->text != NULL && cfg->inputs != WCX_JSON_NONE;
+}
+
+static bool flag_true(const wcx_config *cfg, size_t obj, const char *name) {
+    if (cfg == NULL || cfg->text == NULL || name == NULL || obj == WCX_JSON_NONE) {
+        return false;
+    }
+    const size_t tok = wcx_jdoc_member(&cfg->doc, obj, name);
+    return tok != WCX_JSON_NONE && cfg->doc.toks[tok].type == WCX_JT_TRUE;
+}
+
+bool wcx_config_output_requested(const wcx_config *cfg, const char *name) {
+    return cfg != NULL && flag_true(cfg, cfg->outputs, name);
+}
+
+bool wcx_config_input_bound(const wcx_config *cfg, const char *name) {
+    return cfg != NULL && flag_true(cfg, cfg->inputs, name);
 }
 
 bool wcx_config_is_bound(const wcx_config *cfg, const char *signal) {

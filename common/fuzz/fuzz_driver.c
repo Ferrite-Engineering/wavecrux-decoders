@@ -28,7 +28,10 @@ typedef struct session {
     const WcDecoderDef *def;
     WcDecoderHandle handle;
     bool tiny_slots;
-    bool stopped; // the plugin returned WC_DECODER_ERR; a host stops feeding
+    bool stopped;           // the plugin returned WC_DECODER_ERR; a host stops feeding
+    const wcx_manifest *m;  // the decoder's parsed manifest
+    bool outputs;           // ABI 1.4: every output requested; drain after every call
+    const WcRecord *record; // feed_record's record (NULL: feed or flush)
 } session;
 
 // _Noreturn, so static analysers (MSVC /analyze in particular) know a check
@@ -80,9 +83,87 @@ static void check_transactions(const WcTransaction *tx, size_t n) {
     }
 }
 
-// One feed (sample != NULL) or flush, honouring NEED_MORE_SLOTS like the
-// host: the retry offers exactly the count asked for and must get exactly
-// that many transactions.
+// ABI 1.4: one drained record against the output it names (the host's
+// _copyRecord checks).
+static void check_record(const wcx_manifest *m, const WcRecord *r) {
+    if (r->port >= m->output_count) {
+        violation("a record names no declared output");
+    }
+    const wcx_manifest_port *p = &m->outputs[r->port];
+    if (r->_reserved0 != 0 || r->value_count != p->field_count ||
+        (r->value_count > 0 && r->values == NULL)) {
+        violation("a record's reserved word, value count or values pointer is wrong");
+    }
+    for (size_t i = 0; i < p->field_count; i++) {
+        const wcx_manifest_field *f = &m->fields[p->first_field + i];
+        const WcValue *v = &r->values[i];
+        if (v->_reserved0 != 0) {
+            violation("WcValue._reserved0 is not zero");
+        }
+        if (v->kind == WC_VALUE_ABSENT) {
+            if (!f->optional) {
+                violation("a required record field is absent");
+            }
+            continue;
+        }
+        if (v->kind != (uint32_t)f->type) {
+            violation("a record value's kind is not its field's type");
+        }
+        if (f->type == WCX_FIELD_BOOL && v->u64 > 1u) {
+            violation("a bool record value is neither 0 nor 1");
+        }
+        if (f->type == WCX_FIELD_BYTES || f->type == WCX_FIELD_STRING) {
+            if (v->len > WCX_MAX_VALUE_BYTES || (v->len > 0 && v->ptr == NULL)) {
+                violation("a record value's length or pointer is wrong");
+            }
+            if (f->type == WCX_FIELD_STRING && v->len > 0 &&
+                !wcx_utf8_valid((const char *)v->ptr, (size_t)v->len)) {
+                violation("a string record value is not UTF-8");
+            }
+        }
+    }
+}
+
+// ABI 1.4: drain_records after a call, as the host does when it requested
+// outputs, with the same NEED_MORE_SLOTS rule as transactions.
+static void drain_plugin(session *s) {
+    if (s->stopped || !s->outputs || s->def->streams == NULL ||
+        s->def->streams->drain_records == NULL) {
+        return;
+    }
+    size_t slots = s->tiny_slots ? 1u : DEFAULT_SLOTS;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        WcRecord *out = calloc(slots > 0 ? slots : 1u, sizeof *out);
+        if (out == NULL) {
+            abort();
+        }
+        size_t count = slots;
+        const int32_t rc = s->def->streams->drain_records(s->handle, out, &count);
+        if (rc == WC_DECODER_OK) {
+            if (count > slots || (attempt == 1 && count != slots)) {
+                violation("a drain retry did not deliver exactly the count asked for");
+            }
+            for (size_t i = 0; i < count; i++) {
+                check_record(s->m, &out[i]);
+            }
+            free(out);
+            return;
+        }
+        free(out);
+        if (rc == WC_DECODER_ERR) {
+            s->stopped = true;
+            return;
+        }
+        if (rc != WC_DECODER_NEED_MORE_SLOTS || attempt == 1 || count <= slots) {
+            violation("drain_records NEED_MORE_SLOTS must ask for more slots than offered, once");
+        }
+        slots = count;
+    }
+}
+
+// One feed (sample != NULL), feed_record (s->record != NULL) or flush,
+// honouring NEED_MORE_SLOTS like the host: the retry offers exactly the
+// count asked for and must get exactly that many transactions.
 static void call_plugin(session *s, const WcSample *sample) {
     if (s->stopped) {
         return;
@@ -94,14 +175,21 @@ static void call_plugin(session *s, const WcSample *sample) {
             abort();
         }
         size_t count = slots;
-        const int32_t rc = sample != NULL ? s->def->feed(s->handle, sample, out, &count)
-                                          : s->def->flush(s->handle, out, &count);
+        int32_t rc = WC_DECODER_ERR;
+        if (s->record != NULL) {
+            rc = s->def->streams->feed_record(s->handle, s->record, out, &count);
+        } else if (sample != NULL) {
+            rc = s->def->feed(s->handle, sample, out, &count);
+        } else {
+            rc = s->def->flush(s->handle, out, &count);
+        }
         if (rc == WC_DECODER_OK) {
             if (count > slots || (attempt == 1 && count != slots)) {
                 violation("a retry did not deliver exactly the count NEED_MORE_SLOTS asked for");
             }
             check_transactions(out, count);
             free(out);
+            drain_plugin(s);
             return;
         }
         free(out);
@@ -116,12 +204,29 @@ static void call_plugin(session *s, const WcSample *sample) {
     }
 }
 
+// {"<port>": <flag>, ...} for the given ports: every one true, or (inputs)
+// required ones true and optional ones `optional`.
+static void write_ports(wcx_json *j, const wcx_manifest *m, const wcx_manifest_port *ports,
+                        size_t count, bool optional) {
+    for (size_t i = 0; i < count; i++) {
+        char name[256] = {0};
+        WCX_IGNORE(wcx_manifest_text(m, ports[i].name, name, sizeof name));
+        wcx_json_write_raw(j, i == 0 ? "" : ",", i == 0 ? 0u : 1u);
+        wcx_json_write_string(j, name, strlen(name));
+        const bool on = !ports[i].optional || optional;
+        wcx_json_write_raw(j, on ? ":true" : ":false", on ? 5u : 6u);
+    }
+}
+
 // The template config: every required signal (and, on request, every
-// optional one) bound, `params` as the "parameters" value.
+// optional one) bound, `params` as the "parameters" value; ABI 1.4 "inputs"
+// (every required input bound, optional ones on request) and, on request,
+// "outputs" (every output).
 static char *template_config(const WcDecoderDef *def, const wcx_manifest *m, bool optional,
-                             const char *params, size_t params_len) {
+                             bool outputs, const char *params, size_t params_len) {
     // A 255-byte name escapes to at most 6 bytes per byte.
-    const size_t cap = params_len + 2048u + m->signal_count * 1600u;
+    const size_t cap =
+        params_len + 2048u + (m->signal_count + m->output_count + m->input_count) * 1600u;
     char *buf = malloc(cap);
     if (buf == NULL) {
         abort();
@@ -153,6 +258,16 @@ static char *template_config(const WcDecoderDef *def, const wcx_manifest *m, boo
         wcx_json_write_raw(&j, "{}", 2);
     }
     wcx_json_write_raw(&j, ",\"options\":{}", 13);
+    if (m->input_count > 0) {
+        wcx_json_write_raw(&j, ",\"inputs\":{", 11);
+        write_ports(&j, m, m->inputs, m->input_count, optional);
+        wcx_json_write_raw(&j, "}", 1);
+    }
+    if (outputs && m->output_count > 0) {
+        wcx_json_write_raw(&j, ",\"outputs\":{", 12);
+        write_ports(&j, m, m->outputs, m->output_count, true);
+        wcx_json_write_raw(&j, "}", 1);
+    }
     if (wcx_json_end(&j) == NULL) {
         abort();
     }
@@ -167,6 +282,80 @@ static uint32_t expected_width(const wcx_manifest *m, bool optional) {
         }
     }
     return total;
+}
+
+// ABI 1.4: one value of a fuzzed record, into `v` (bytes into a fresh
+// allocation in *owned, freed by the caller).
+static void read_value(reader *r, const wcx_manifest_field *f, bool raw, WcValue *v,
+                       uint8_t **owned) {
+    memset(v, 0, sizeof *v);
+    const uint8_t sel = read_u8(r);
+    uint32_t kind = raw ? sel : (sel == 0 && f->optional ? WC_VALUE_ABSENT : (uint32_t)f->type);
+    v->kind = kind;
+    if (kind == WC_VALUE_U64 || kind == WC_VALUE_I64 || kind == WC_VALUE_BOOL) {
+        v->u64 = read_varint(r);
+        if (kind == WC_VALUE_BOOL && !raw) {
+            v->u64 &= 1u;
+        }
+    } else if (kind == WC_VALUE_BYTES || kind == WC_VALUE_STRING) {
+        uint64_t len = read_varint(r);
+        const size_t avail = r->size - r->pos;
+        len = len > WCX_FUZZ_MAX_VALUE ? WCX_FUZZ_MAX_VALUE : len;
+        len = len > avail ? avail : len;
+        // A NUL after the bytes, as the host puts after STRING bytes.
+        uint8_t *bytes = calloc(1, (size_t)len + 1u);
+        if (bytes == NULL) {
+            abort();
+        }
+        if (len > 0) {
+            memcpy(bytes, r->data + r->pos, (size_t)len);
+        }
+        r->pos += (size_t)len;
+        *owned = bytes;
+        v->ptr = bytes;
+        v->len = len;
+    }
+}
+
+// ABI 1.4: the record stream of a decoder that declares inputs.
+static void feed_stream_records(session *s, reader *r) {
+    const wcx_manifest *m = s->m;
+    uint64_t ts = 0;
+    for (unsigned n = 0; n < WCX_FUZZ_MAX_SAMPLES && r->pos < r->size && !s->stopped; n++) {
+        const uint8_t flags = read_u8(r);
+        const bool raw = (flags & WCX_FUZZ_REC_RAW) != 0;
+        const uint64_t dt = read_varint(r);
+        const uint64_t dur = read_varint(r);
+        const uint8_t port_byte = read_u8(r);
+        if ((flags & WCX_FUZZ_BACKWARDS) != 0) {
+            ts = dt > ts ? 0u : ts - dt;
+        } else {
+            ts = dt > UINT64_MAX - ts ? UINT64_MAX : ts + dt;
+        }
+        const size_t port = raw ? port_byte : port_byte % m->input_count;
+        // A raw port past the inputs still gets the first input's fields: the
+        // plugin must reject it, whatever follows.
+        const wcx_manifest_port *p = &m->inputs[port < m->input_count ? port : 0];
+        WcValue values[WCX_MAX_STREAM_FIELDS];
+        uint8_t *owned[WCX_MAX_STREAM_FIELDS] = {NULL};
+        for (size_t i = 0; i < p->field_count; i++) {
+            read_value(r, &m->fields[p->first_field + i], raw, &values[i], &owned[i]);
+        }
+        WcRecord rec;
+        memset(&rec, 0, sizeof rec);
+        rec.start_fs = ts;
+        rec.end_fs = dur > UINT64_MAX - ts ? UINT64_MAX : ts + dur;
+        rec.values = p->field_count > 0 ? values : NULL;
+        rec.value_count = (uint32_t)p->field_count;
+        rec.port = (uint32_t)port;
+        rec.flags = (flags & WCX_FUZZ_REC_ERROR) != 0 ? WC_RECORD_ERROR : 0u;
+        s->record = &rec;
+        call_plugin(s, NULL);
+        s->record = NULL;
+        for (size_t i = 0; i < p->field_count; i++) {
+            free(owned[i]);
+        }
+    }
 }
 
 static void feed_records(session *s, reader *r, uint32_t width) {
@@ -228,6 +417,7 @@ static void run_decoder(const WcDecoderDef *def, reader *r, uint8_t flags) {
     const char *cfg_bytes = (const char *)r->data + r->pos;
     r->pos += len;
     const bool optional = (flags & WCX_FUZZ_BIND_OPTIONAL) != 0;
+    const bool outputs = (flags & WCX_FUZZ_OUTPUTS) != 0 && m->output_count > 0;
     char *config = NULL;
     if ((flags & WCX_FUZZ_RAW_CONFIG) != 0) {
         config = calloc(1, len + 1u);
@@ -238,12 +428,26 @@ static void run_decoder(const WcDecoderDef *def, reader *r, uint8_t flags) {
             memcpy(config, cfg_bytes, len);
         }
     } else {
-        config = template_config(def, m, optional, cfg_bytes, len);
+        config = template_config(def, m, optional, outputs, cfg_bytes, len);
     }
-    session s = {def, def->create(config), (flags & WCX_FUZZ_TINY_SLOTS) != 0, false};
+    if ((m->output_count > 0 || m->input_count > 0) &&
+        (def->streams == NULL || def->streams->struct_size < sizeof(WcDecoderStreams) ||
+         (m->output_count > 0 && def->streams->drain_records == NULL) ||
+         (m->input_count > 0 && def->streams->feed_record == NULL))) {
+        violation("a decoder that declares streams lacks WcDecoderDef.streams or a callback");
+    }
+    // A raw config may request outputs too; drain whenever the decoder has
+    // any (draining an unrequested producer must hand over nothing).
+    session s = {
+        def, def->create(config), (flags & WCX_FUZZ_TINY_SLOTS) != 0, false, m, m->output_count > 0,
+        NULL};
     free(config);
     if (s.handle != NULL) {
-        feed_records(&s, r, expected_width(m, optional));
+        if (m->input_count > 0) {
+            feed_stream_records(&s, r);
+        } else {
+            feed_records(&s, r, expected_width(m, optional));
+        }
         call_plugin(&s, NULL);
         def->destroy(s.handle);
     }
@@ -312,6 +516,40 @@ void wcx_fuzz_seed_sample(wcx_fuzz_seed *s, uint64_t dt_fs, const uint8_t *bits,
     }
     seed_put(s, rec, n);
     seed_put(s, bits, nbytes);
+}
+
+static void seed_varint(wcx_fuzz_seed *s, uint64_t v) {
+    uint8_t b[10] = {0};
+    size_t n = 0;
+    for (unsigned i = 0; i < 10u; i++) {
+        const uint8_t low = (uint8_t)(v & 0x7Fu);
+        v >>= 7u;
+        b[n++] = (uint8_t)(v != 0 ? (low | 0x80u) : low);
+        if (v == 0) {
+            break;
+        }
+    }
+    seed_put(s, b, n);
+}
+
+void wcx_fuzz_seed_record(wcx_fuzz_seed *s, uint64_t dt_fs, uint64_t duration_fs, uint8_t port,
+                          bool is_error, const WcValue *values, size_t count) {
+    const uint8_t flags = is_error ? (uint8_t)WCX_FUZZ_REC_ERROR : 0u;
+    seed_put(s, &flags, 1);
+    seed_varint(s, dt_fs);
+    seed_varint(s, duration_fs);
+    seed_put(s, &port, 1);
+    for (size_t i = 0; i < count && values != NULL; i++) {
+        const WcValue *v = &values[i];
+        const uint8_t sel = v->kind == WC_VALUE_ABSENT ? 0u : 1u;
+        seed_put(s, &sel, 1);
+        if (v->kind == WC_VALUE_U64 || v->kind == WC_VALUE_I64 || v->kind == WC_VALUE_BOOL) {
+            seed_varint(s, v->u64);
+        } else if (v->kind == WC_VALUE_BYTES || v->kind == WC_VALUE_STRING) {
+            seed_varint(s, v->len);
+            seed_put(s, v->ptr, (size_t)v->len);
+        }
+    }
 }
 
 void wcx_fuzz_seed_free(wcx_fuzz_seed *s) {

@@ -224,6 +224,205 @@ static bool parse_params(wcx_manifest *m, wcx_error *err) {
     return true;
 }
 
+// ── ABI 1.4 streams (_decodeStreamPorts, _decodeStreamFields) ────────────────
+
+// [a-z][a-z0-9_]*, decoded from string token `tok` into buf.
+static bool port_name(const wcx_jdoc *d, size_t tok, char buf[NAME_CAP]) {
+    size_t len = 0;
+    if (tok == WCX_JSON_NONE || d->toks[tok].type != WCX_JT_STRING ||
+        !wcx_jdoc_string(d, tok, buf, NAME_CAP, &len) || len == 0 || buf[0] < 'a' || buf[0] > 'z') {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        const char c = buf[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// [a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+
+static bool stream_name(const wcx_jdoc *d, size_t tok) {
+    char buf[NAME_CAP] = {0};
+    size_t len = 0;
+    if (tok == WCX_JSON_NONE || d->toks[tok].type != WCX_JT_STRING ||
+        !wcx_jdoc_string(d, tok, buf, sizeof buf, &len) || len == 0) {
+        return false;
+    }
+    unsigned segments = 0;
+    bool at_start = true;
+    for (size_t i = 0; i < len; i++) {
+        const char c = buf[i];
+        if (at_start) {
+            if (c < 'a' || c > 'z') {
+                return false;
+            }
+            at_start = false;
+            segments++;
+        } else if (c == '.') {
+            at_start = true;
+        } else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+            return false;
+        }
+    }
+    return !at_start && segments >= 2u;
+}
+
+static wcx_field_type field_type_of(const wcx_jdoc *d, size_t tok) {
+    static const struct {
+        const char *name;
+        wcx_field_type type;
+    } types[] = {
+        {"u64", WCX_FIELD_U64},     {"i64", WCX_FIELD_I64},       {"bool", WCX_FIELD_BOOL},
+        {"bytes", WCX_FIELD_BYTES}, {"string", WCX_FIELD_STRING},
+    };
+    for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) {
+        if (wcx_jdoc_string_equals(d, tok, types[i].name)) {
+            return types[i].type;
+        }
+    }
+    return WCX_FIELD_NONE;
+}
+
+// A member that must be absent, null or true/false; *out gets its value.
+static bool optional_bool(const wcx_jdoc *d, size_t obj, const char *key, bool *out) {
+    const size_t tok = present(d, obj, key);
+    *out = false;
+    if (tok == WCX_JSON_NONE) {
+        return true;
+    }
+    if (d->toks[tok].type == WCX_JT_TRUE) {
+        *out = true;
+        return true;
+    }
+    return d->toks[tok].type == WCX_JT_FALSE;
+}
+
+static bool parse_fields(wcx_manifest *m, size_t arr, const char *key, const char *port,
+                         wcx_manifest_port *p, wcx_error *err) {
+    const wcx_jdoc *d = &m->doc;
+    if (arr == WCX_JSON_NONE || d->toks[arr].type != WCX_JT_ARRAY) {
+        wcx_error_set(err, "%s \"%s\": fields must be an array", key, port);
+        return false;
+    }
+    p->first_field = m->field_total;
+    size_t e = arr + 1;
+    for (uint32_t i = 0; i < d->toks[arr].size; i++, e = d->toks[e].next) {
+        char name[NAME_CAP] = {0};
+        if (d->toks[e].type != WCX_JT_OBJECT) {
+            wcx_error_set(err, "%s \"%s\": each field must be a JSON object", key, port);
+            return false;
+        }
+        wcx_manifest_field f = {0};
+        f.name = wcx_jdoc_member(d, e, "name");
+        if (!port_name(d, f.name, name)) {
+            wcx_error_set(err, "%s \"%s\": a field name is not [a-z][a-z0-9_]*", key, port);
+            return false;
+        }
+        for (size_t k = p->first_field; k < m->field_total; k++) {
+            if (wcx_jdoc_string_equals(d, m->fields[k].name, name)) {
+                wcx_error_set(err, "%s \"%s\": two fields named \"%s\"", key, port, name);
+                return false;
+            }
+        }
+        const size_t type = wcx_jdoc_member(d, e, "type");
+        f.type = type != WCX_JSON_NONE ? field_type_of(d, type) : WCX_FIELD_NONE;
+        if (f.type == WCX_FIELD_NONE) {
+            wcx_error_set(err, "%s \"%s\": field \"%s\" has an unknown type", key, port, name);
+            return false;
+        }
+        f.unit = present(d, e, "unit");
+        if ((f.unit != WCX_JSON_NONE && d->toks[f.unit].type != WCX_JT_STRING) ||
+            !optional_bool(d, e, "optional", &f.optional) ||
+            !optional_string(d, e, "description")) {
+            wcx_error_set(err,
+                          "%s \"%s\": field \"%s\" unit and description must be strings and "
+                          "optional true or false",
+                          key, port, name);
+            return false;
+        }
+        if (m->field_total >= WCX_MANIFEST_MAX_FIELDS ||
+            m->field_total - p->first_field >= WCX_MAX_STREAM_FIELDS) {
+            wcx_error_set(err,
+                          "manifest declares too many stream fields (at most %u per port, "
+                          "%u in all)",
+                          WCX_MAX_STREAM_FIELDS, WCX_MANIFEST_MAX_FIELDS);
+            return false;
+        }
+        m->fields[m->field_total++] = f;
+    }
+    p->field_count = m->field_total - p->first_field;
+    return true;
+}
+
+static bool parse_ports(wcx_manifest *m, const char *key, bool inputs, wcx_error *err) {
+    const wcx_jdoc *d = &m->doc;
+    const size_t arr = present(d, 0, key);
+    if (arr == WCX_JSON_NONE) {
+        return true;
+    }
+    if (d->toks[arr].type != WCX_JT_ARRAY) {
+        wcx_error_set(err, "%s must be a JSON array", key);
+        return false;
+    }
+    wcx_manifest_port *ports = inputs ? m->inputs : m->outputs;
+    size_t *count = inputs ? &m->input_count : &m->output_count;
+    size_t e = arr + 1;
+    for (uint32_t i = 0; i < d->toks[arr].size; i++, e = d->toks[e].next) {
+        char name[NAME_CAP] = {0};
+        if (d->toks[e].type != WCX_JT_OBJECT) {
+            wcx_error_set(err, "each entry of %s must be a JSON object", key);
+            return false;
+        }
+        wcx_manifest_port p = {0};
+        p.name = wcx_jdoc_member(d, e, "name");
+        if (!port_name(d, p.name, name)) {
+            wcx_error_set(err, "%s entry has a name that is not [a-z][a-z0-9_]*", key);
+            return false;
+        }
+        for (size_t k = 0; k < *count; k++) {
+            if (wcx_jdoc_string_equals(d, ports[k].name, name)) {
+                wcx_error_set(err, "%s has two entries named \"%s\"", key, name);
+                return false;
+            }
+        }
+        p.stream = wcx_jdoc_member(d, e, "stream");
+        if (!stream_name(d, p.stream)) {
+            wcx_error_set(err,
+                          "%s \"%s\": stream must be two or more dot-separated lowercase "
+                          "segments",
+                          key, name);
+            return false;
+        }
+        const size_t ver = wcx_jdoc_member(d, e, "version");
+        int64_t version = 0;
+        if (ver == WCX_JSON_NONE || !wcx_jdoc_int64(d, ver, &version) || version < 1 ||
+            version > (int64_t)UINT32_MAX) {
+            wcx_error_set(err, "%s \"%s\": version must be an integer from 1", key, name);
+            return false;
+        }
+        p.version = (uint32_t)version;
+        if (inputs && (!optional_bool(d, e, "optional", &p.optional) ||
+                       !optional_string(d, e, "display_name"))) {
+            wcx_error_set(err,
+                          "input \"%s\": optional must be true or false and display_name a "
+                          "string",
+                          name);
+            return false;
+        }
+        if (*count >= WCX_MAX_STREAM_PORTS) {
+            wcx_error_set(err, "manifest declares more than %u %s", WCX_MAX_STREAM_PORTS, key);
+            return false;
+        }
+        if (!parse_fields(m, wcx_jdoc_member(d, e, "fields"), key, name, &p, err)) {
+            return false;
+        }
+        ports[(*count)++] = p;
+    }
+    return true;
+}
+
 bool wcx_manifest_parse(wcx_manifest *m, const char *json, wcx_error *err) {
     if (m == NULL) {
         return false;
@@ -262,8 +461,16 @@ bool wcx_manifest_parse(wcx_manifest *m, const char *json, wcx_error *err) {
         return false;
     }
     // Required bindings first, then optional (line 605: attachBindings).
-    return parse_signals(m, "signals", false, err) &&
-           parse_signals(m, "optional_signals", true, err) && parse_params(m, err);
+    if (!parse_signals(m, "signals", false, err) ||
+        !parse_signals(m, "optional_signals", true, err) || !parse_params(m, err) ||
+        !parse_ports(m, "outputs", false, err) || !parse_ports(m, "inputs", true, err)) {
+        return false;
+    }
+    if (m->input_count > 0 && m->signal_count > 0) {
+        wcx_error_set(err, "a decoder that declares inputs declares no signals");
+        return false;
+    }
+    return true;
 }
 
 size_t wcx_manifest_find_signal(const wcx_manifest *m, const char *name) {
@@ -315,4 +522,55 @@ bool wcx_manifest_check_signals(const wcx_manifest *m, const wcx_signal_spec *sp
         }
     }
     return true;
+}
+
+// A unit token equals a C unit: both absent, or the same text.
+static bool unit_equals(const wcx_manifest *m, size_t tok, const char *unit) {
+    if (tok == WCX_JSON_NONE || unit == NULL) {
+        return tok == WCX_JSON_NONE && unit == NULL;
+    }
+    return wcx_jdoc_string_equals(&m->doc, tok, unit);
+}
+
+static bool check_ports(const wcx_manifest *m, const wcx_manifest_port *ports, size_t count,
+                        const wcx_stream_spec *specs, size_t n, const char *key, wcx_error *err) {
+    if (count != n || (n > 0 && specs == NULL)) {
+        wcx_error_set(err, "decoder %s table has %lu entries but its manifest declares %lu", key,
+                      (unsigned long)n, (unsigned long)count);
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const wcx_manifest_port *p = &ports[i];
+        const wcx_stream_spec *s = &specs[i];
+        char name[NAME_CAP] = {0};
+        WCX_IGNORE(wcx_manifest_text(m, p->name, name, sizeof name));
+        bool ok = s->name != NULL && s->stream != NULL &&
+                  wcx_jdoc_string_equals(&m->doc, p->name, s->name) &&
+                  wcx_jdoc_string_equals(&m->doc, p->stream, s->stream) &&
+                  s->version == p->version && s->optional == p->optional &&
+                  s->field_count == p->field_count && (s->field_count == 0 || s->fields != NULL);
+        for (size_t f = 0; ok && f < p->field_count; f++) {
+            const wcx_manifest_field *mf = &m->fields[p->first_field + f];
+            const wcx_field_spec *cf = &s->fields[f];
+            ok = cf->name != NULL && wcx_jdoc_string_equals(&m->doc, mf->name, cf->name) &&
+                 cf->type == mf->type && cf->optional == mf->optional &&
+                 unit_equals(m, mf->unit, cf->unit);
+        }
+        if (!ok) {
+            wcx_error_set(err, "decoder %s table entry %lu does not match manifest entry \"%s\"",
+                          key, (unsigned long)i, name);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool wcx_manifest_check_streams(const wcx_manifest *m, const wcx_stream_spec *outputs,
+                                size_t output_count, const wcx_stream_spec *inputs,
+                                size_t input_count, wcx_error *err) {
+    if (m == NULL) {
+        return false;
+    }
+    return check_ports(m, m->outputs, m->output_count, outputs, output_count, "outputs", err) &&
+           check_ports(m, m->inputs, m->input_count, inputs, input_count, "inputs", err);
 }

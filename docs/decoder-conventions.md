@@ -79,6 +79,42 @@ manual.
   a summary transaction with `occurrences` (WaveCrux's built-in decoders do
   the same).
 
+## Streams
+
+From ABI 1.4 one decoder's output can feed another: a producer declares
+typed record streams under `outputs`, a reader declares `inputs` instead of
+signals, and WaveCrux binds each input to one output of one other decoder
+row (`include/wavecrux_decoder.h`, "streams"). The base in `common/` does the
+plumbing (`wcx/decoder.h`, `wcx/stream.h`).
+
+- **Stream names** are `<protocol>.<unit>`, lowercase, two or more
+  dot-separated segments of `[a-z][a-z0-9_]*`: `pcie.tlp`, `usb.packet`.
+  Port and field names are `[a-z][a-z0-9_]*`. A port is named after what it
+  carries (`tlp`, `peer`), not after the stream.
+- **A record is one protocol unit**, the same unit the producer already
+  shows as a transaction, at the same times. Records carry the unit's
+  content as data (bytes, numbers, flags), not its label.
+- **Versioning.** A producer may add fields to an output in a later release
+  under the same version. It never removes a field, changes a type or unit,
+  or makes a field optional: that is a new `version`, which no existing
+  reader binds to. A reader declares only the fields it reads, so added
+  fields never break it.
+- **Units** are free strings compared exactly (`"fs"`, `"byte"`); give one
+  only when the number means nothing without it.
+- **Errors** travel as data. A unit the producer reports as an error is still
+  a record, with `WC_RECORD_ERROR` set and fields that say why; the stream's
+  document says what a reader does with it.
+- **Every well-known stream is documented** in `docs/streams/<stream>.md`,
+  normatively for producer and reader: each field, its type and meaning, the
+  error flag's rule and which decoders produce it. A change to a stream
+  changes its document in the same commit.
+- **Readers in an older host.** A reading decoder whose config has no
+  `inputs` key is running in WaveCrux before 2.1; the base reports that as
+  its one error transaction.
+- **Text output of records** (the host emulator, fixtures): `bytes` values as
+  `0x`-prefixed lowercase hex, other fields as JSON numbers, booleans and
+  strings.
+
 ## Files in a decoder directory
 
 ```

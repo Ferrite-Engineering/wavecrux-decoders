@@ -188,6 +188,47 @@ WCX_TEST(size_ceiling) {
     free(big);
 }
 
+// ABI 1.4: the host's _serializeConfig adds "outputs" for a producer a
+// reader is bound to and "inputs" for a reader (wavecrux_decoder.h,
+// `manifest_json`).
+WCX_TEST(stream_keys) {
+    wcx_config c;
+    WCX_REQUIRE(wcx_config_parse(
+        &c, "{\"outputs\":{\"tlp\":true,\"x\":false},\"inputs\":{\"a\":true,\"b\":false}}", NULL));
+    WCX_CHECK(wcx_config_output_requested(&c, "tlp"));
+    WCX_CHECK(!wcx_config_output_requested(&c, "x"));
+    WCX_CHECK(!wcx_config_output_requested(&c, "nope"));
+    WCX_CHECK(wcx_config_has_inputs(&c));
+    WCX_CHECK(wcx_config_input_bound(&c, "a"));
+    WCX_CHECK(!wcx_config_input_bound(&c, "b"));
+    WCX_CHECK(!wcx_config_input_bound(&c, NULL));
+    wcx_config_free(&c);
+    // The 1.3 shape: neither key. An empty "inputs" still says 1.4.
+    WCX_REQUIRE(wcx_config_parse(&c, "{\"signal_bindings\":{}}", NULL));
+    WCX_CHECK(!wcx_config_has_inputs(&c));
+    WCX_CHECK(!wcx_config_output_requested(&c, "tlp"));
+    wcx_config_free(&c);
+    WCX_REQUIRE(wcx_config_parse(&c, "{\"inputs\":{},\"outputs\":null}", NULL));
+    WCX_CHECK(wcx_config_has_inputs(&c));
+    wcx_config_free(&c);
+    static const char *const bad[] = {
+        "{\"outputs\":[]}",          "{\"inputs\":\"a\"}",
+        "{\"outputs\":{\"t\":1}}",   "{\"inputs\":{\"a\":\"true\"}}",
+        "{\"inputs\":{\"a\":null}}", "{\"outputs\":{\"t\":true,\"u\":{}}}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        wcx_error err = {{0}};
+        if (wcx_config_parse(&c, bad[i], &err)) {
+            WCX_FAIL("accepted %s", bad[i]);
+        }
+        wcx_config_free(&c);
+    }
+    wcx_error err = {{0}};
+    WCX_CHECK(!wcx_config_parse(&c, "{\"inputs\":{\"a\":0}}", &err));
+    WCX_CHECK_STR_EQ(err.msg, "configuration \"inputs\" values must be true or false");
+    WCX_CHECK(!wcx_config_has_inputs(NULL));
+}
+
 int main(void) {
     wcx_test t = WCX_TEST_INIT;
     WCX_RUN(&t, parses_the_host_shape);
@@ -197,5 +238,6 @@ int main(void) {
     WCX_RUN(&t, rejects_hostile_configs);
     WCX_RUN(&t, null_members_are_absent);
     WCX_RUN(&t, size_ceiling);
+    WCX_RUN(&t, stream_keys);
     return wcx_test_finish(&t);
 }
