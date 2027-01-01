@@ -61,3 +61,13 @@ would refuse or show failed:
   with 64 records queued. Either way `src`'s drain returns an error, `relay`
   runs on nothing and prints no transactions (`empty.expected.json`), and
   wcxhost notes that the producer did not finish.
+- `violating_producer` gives `src` `breach` 2 (and `burst` 1, one record per
+  edge). The records of edges 1 and 2 (`value` 90 and 195) are handed over
+  as built; the record of edge 3, the third, has a `value` of kind
+  `WC_VALUE_I64` where the field is `u64`, and the drain still returns
+  `WC_DECODER_OK`. wcxhost counts one ABI contract violation ("a value has
+  kind 2, not its field's type 1") and exits 3. `src` is incomplete even
+  though no call failed, so `relay` runs on nothing: not on the two good
+  records, which would print `in:90` and `in:195`. It prints no transactions
+  (`empty.expected.json`), and wcxhost notes that the producer did not
+  finish.

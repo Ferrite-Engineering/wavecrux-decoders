@@ -134,6 +134,22 @@ wcx_add_chain_test(wcxhost.chain.failed_producer_midrun
 wcx_add_chain_test(wcxhost.chain.failed_producer_midrun.note
     "${_wcxh_refused}/failed_producer_midrun.chain.json"
     PASS_REGULAR_EXPRESSION "stage src: drain_records returned 1.*stage relay: input in's producer src did not finish")
+# A producer that hands over a record breaking the ABI contract (its drain
+# still returns OK) is incomplete too: its reader runs on nothing, not on the
+# records drained before the broken one (chain.c's `violations == 0` term).
+# wcxhost exits 3 for the violation, so the test passes on the notes.
+wcx_add_chain_test(wcxhost.chain.violating_producer
+    "${_wcxh_refused}/violating_producer.chain.json"
+    CHECK "${_wcxh_refused}/empty.expected.json"
+    PASS_REGULAR_EXPRESSION
+    "ABI contract violation \\(1\\): stage src: .*stage relay: input in's producer src did not finish")
+# The same chain: red if the relay prints any transaction (its labels are
+# "in:<value>"), which it would for the two records drained before the
+# broken one.
+wcx_add_chain_test(wcxhost.chain.violating_producer.reader_silent
+    "${_wcxh_refused}/violating_producer.chain.json"
+    PASS_REGULAR_EXPRESSION "\"label\":\"in:")
+set_tests_properties(wcxhost.chain.violating_producer.reader_silent PROPERTIES WILL_FAIL TRUE)
 add_test(NAME wcxhost.chain.reader_alone
          COMMAND wcxhost --plugin "$<TARGET_FILE:wcx_stream_echo>" --decoder test.counter_relay
                  --vcd "${_wcxh_stream}/counter_source_burst_10ps.vcd"
