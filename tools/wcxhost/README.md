@@ -124,8 +124,10 @@ is no `print`), or with `--records <id>` that decoder's records; `--check`
 and `--out` work as above. Paths in the file are relative to it, and `--vcd`
 overrides its `vcd`. A chain WaveCrux could not run, such as an input that
 reads a decoder listed after it or a stream the input cannot read, stops with
-exit status 2 and says why. When a producer fails (a bad parameter, or its
-`drain_records` returns an error), its readers run on nothing and print no
+exit status 2 and says why. When a producer fails (its create returns NULL,
+for example on a bad parameter; a `feed`, `flush` or `drain_records` call
+returns an error; or a record it hands over breaks the ABI contract, which
+also ends wcxhost with exit status 3), its readers run on nothing and print no
 transactions, as WaveCrux shows them failed, and wcxhost notes which producer
 did not finish.
 

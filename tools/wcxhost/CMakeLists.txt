@@ -150,6 +150,11 @@ wcx_add_chain_test(wcxhost.chain.violating_producer.reader_silent
     "${_wcxh_refused}/violating_producer.chain.json"
     PASS_REGULAR_EXPRESSION "\"label\":\"in:")
 set_tests_properties(wcxhost.chain.violating_producer.reader_silent PROPERTIES WILL_FAIL TRUE)
+# The shipped README names every one of those causes, the broken record's
+# exit status 3 included.
+add_test(NAME wcxhost.readme.failed_producer_causes
+         COMMAND "${CMAKE_COMMAND}" "-DREADME=${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+                 -P "${_wcxh_tests}/readme_failed_producer.cmake")
 add_test(NAME wcxhost.chain.reader_alone
          COMMAND wcxhost --plugin "$<TARGET_FILE:wcx_stream_echo>" --decoder test.counter_relay
                  --vcd "${_wcxh_stream}/counter_source_burst_10ps.vcd"
